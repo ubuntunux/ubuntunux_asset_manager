@@ -1,0 +1,171 @@
+{
+  "$defs": {
+    "FlightRecorderEventKind": {
+      "description": "Structured causal event recorded by the `FlightRecorder` ring buffer (`ADR-011`).",
+      "oneOf": [
+        {
+          "properties": {
+            "entity_count": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "tick_advanced",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "entity_count"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "applied": {
+              "type": "boolean"
+            },
+            "command_index": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "command_kind": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "command_applied",
+              "type": "string"
+            },
+            "spawned_entity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Handle_EntityTag"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "command_index",
+            "command_kind",
+            "applied"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entity": {
+              "$ref": "#/$defs/Handle_EntityTag"
+            },
+            "kind": {
+              "const": "entity_spawned",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "entity",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entity": {
+              "$ref": "#/$defs/Handle_EntityTag"
+            },
+            "kind": {
+              "const": "entity_despawned",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "category": {
+              "type": "string"
+            },
+            "entity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Handle_EntityTag"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "custom",
+              "type": "string"
+            },
+            "payload": true
+          },
+          "required": [
+            "kind",
+            "category",
+            "payload"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Handle_EntityTag": {
+      "additionalProperties": false,
+      "properties": {
+        "generation": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "index",
+        "generation"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Timestamped entry inside `sim_world::FlightRecorder`.",
+  "properties": {
+    "event": {
+      "$ref": "#/$defs/FlightRecorderEventKind"
+    },
+    "sequence": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "tick": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "tick",
+    "sequence",
+    "event"
+  ],
+  "title": "FlightRecorderEntry",
+  "type": "object"
+}

@@ -1,0 +1,960 @@
+{
+  "$defs": {
+    "Aabb": {
+      "description": "Axis-aligned bounding box in LH Y-Up space.",
+      "properties": {
+        "max": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "min": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "min",
+        "max"
+      ],
+      "type": "object"
+    },
+    "AssetGuid": {
+      "description": "128-bit BLAKE3-truncated asset identifier encoded as 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "CameraState": {
+      "description": "Camera parameters extracted into a `RenderFramePacket`.",
+      "properties": {
+        "aspect": {
+          "format": "float",
+          "type": "number"
+        },
+        "far": {
+          "format": "float",
+          "type": "number"
+        },
+        "fov_deg": {
+          "format": "float",
+          "type": "number"
+        },
+        "near": {
+          "format": "float",
+          "type": "number"
+        },
+        "position": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "target": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "up": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "position",
+        "target",
+        "up",
+        "fov_deg",
+        "near",
+        "far",
+        "aspect"
+      ],
+      "type": "object"
+    },
+    "DebugPrimitive": {
+      "description": "Debug line/sphere/box overlay primitive.",
+      "oneOf": [
+        {
+          "properties": {
+            "color_rgba": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "end": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "kind": {
+              "const": "line",
+              "type": "string"
+            },
+            "start": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "start",
+            "end",
+            "color_rgba"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "aabb": {
+              "$ref": "#/$defs/Aabb"
+            },
+            "color_rgba": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "kind": {
+              "const": "aabb",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "aabb",
+            "color_rgba"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "center": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "color_rgba": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "kind": {
+              "const": "sphere",
+              "type": "string"
+            },
+            "radius": {
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "center",
+            "radius",
+            "color_rgba"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Diagnostic": {
+      "description": "Structured machine-readable diagnostic returned by commands, cookers, and validators.",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "fix_hint": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "metrics": true,
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "target_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "target_path",
+        "message",
+        "metrics",
+        "fix_hint"
+      ],
+      "type": "object"
+    },
+    "DrawItem": {
+      "description": "Immutable per-instance draw submission emitted by `SimWorld`.",
+      "properties": {
+        "camera_relative_matrix": {
+          "default": [
+            [
+              1.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              1.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "description": "Column-major 4x4 interpolated transform with camera position subtracted in `f64` on CPU.",
+          "items": {
+            "items": {
+              "format": "float",
+              "type": "number"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "entity": {
+          "$ref": "#/$defs/Handle_EntityTag"
+        },
+        "material": {
+          "$ref": "#/$defs/AssetGuid"
+        },
+        "mesh": {
+          "$ref": "#/$defs/AssetGuid"
+        },
+        "prev_camera_relative_matrix": {
+          "default": [
+            [
+              1.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              1.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "description": "Column-major 4x4 previous-tick transform with camera position subtracted in `f64` on CPU.",
+          "items": {
+            "items": {
+              "format": "float",
+              "type": "number"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "prev_world_matrix": {
+          "description": "Column-major 4x4 previous-tick world transform (motion vectors / TAA).",
+          "items": {
+            "items": {
+              "format": "float",
+              "type": "number"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "skin_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skin_offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "world_aabb": {
+          "$ref": "#/$defs/Aabb"
+        },
+        "world_matrix": {
+          "description": "Column-major 4x4 interpolated world transform.",
+          "items": {
+            "items": {
+              "format": "float",
+              "type": "number"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        }
+      },
+      "required": [
+        "entity",
+        "mesh",
+        "material",
+        "world_matrix",
+        "prev_world_matrix",
+        "world_aabb",
+        "skin_count"
+      ],
+      "type": "object"
+    },
+    "EntitySnapshotDto": {
+      "properties": {
+        "components": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "entity": {
+          "$ref": "#/$defs/Handle_EntityTag"
+        }
+      },
+      "required": [
+        "entity",
+        "components"
+      ],
+      "type": "object"
+    },
+    "EnvironmentFrameState": {
+      "description": "High-level environment state (atmosphere, sun/moon, ocean, fog).",
+      "properties": {
+        "fog_density": {
+          "format": "float",
+          "type": "number"
+        },
+        "ocean_enabled": {
+          "type": "boolean"
+        },
+        "sea_level_y": {
+          "format": "float",
+          "type": "number"
+        },
+        "sun_direction": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "sun_intensity": {
+          "format": "float",
+          "type": "number"
+        },
+        "time_of_day_hours": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "time_of_day_hours",
+        "sun_direction",
+        "sun_intensity",
+        "fog_density",
+        "ocean_enabled",
+        "sea_level_y"
+      ],
+      "type": "object"
+    },
+    "Handle_EntityTag": {
+      "additionalProperties": false,
+      "properties": {
+        "generation": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "index",
+        "generation"
+      ],
+      "type": "object"
+    },
+    "LookDevPostFxSettings": {
+      "description": "Early Look-Dev post-processing controls (`Phase 3`, ACES/auto-exposure/16-bit pixel art/DoF).",
+      "properties": {
+        "auto_exposure_enabled": {
+          "type": "boolean"
+        },
+        "dof_aperture": {
+          "format": "float",
+          "type": "number"
+        },
+        "dof_focus_depth_rev_z": {
+          "format": "float",
+          "type": "number"
+        },
+        "edge_outline_strength": {
+          "format": "float",
+          "type": "number"
+        },
+        "exposure": {
+          "format": "float",
+          "type": "number"
+        },
+        "fog_scattering": {
+          "format": "float",
+          "type": "number"
+        },
+        "max_ev": {
+          "format": "float",
+          "type": "number"
+        },
+        "min_ev": {
+          "format": "float",
+          "type": "number"
+        },
+        "pixel_art_16bit": {
+          "type": "boolean"
+        },
+        "pixel_scale": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "exposure",
+        "auto_exposure_enabled",
+        "min_ev",
+        "max_ev",
+        "pixel_art_16bit",
+        "pixel_scale",
+        "edge_outline_strength",
+        "dof_focus_depth_rev_z",
+        "dof_aperture",
+        "fog_scattering"
+      ],
+      "type": "object"
+    },
+    "RenderFramePacket": {
+      "description": "Immutable frame extraction packet decoupling Layer 1 simulation from Layer 2 rendering.",
+      "properties": {
+        "alpha": {
+          "format": "float",
+          "type": "number"
+        },
+        "camera": {
+          "$ref": "#/$defs/CameraState"
+        },
+        "debug_primitives": {
+          "items": {
+            "$ref": "#/$defs/DebugPrimitive"
+          },
+          "type": "array"
+        },
+        "environment": {
+          "$ref": "#/$defs/EnvironmentFrameState"
+        },
+        "halton_jitter_px": {
+          "default": [
+            0.0,
+            0.0
+          ],
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "lookdev": {
+          "$ref": "#/$defs/LookDevPostFxSettings",
+          "default": {
+            "auto_exposure_enabled": true,
+            "dof_aperture": 0.0,
+            "dof_focus_depth_rev_z": 0.019999999552965164,
+            "edge_outline_strength": 0.3499999940395355,
+            "exposure": 1.0,
+            "fog_scattering": 0.25,
+            "max_ev": 3.5,
+            "min_ev": -2.0,
+            "pixel_art_16bit": false,
+            "pixel_scale": 3
+          }
+        },
+        "opaque_draws": {
+          "items": {
+            "$ref": "#/$defs/DrawItem"
+          },
+          "type": "array"
+        },
+        "skin_matrices": {
+          "items": {
+            "items": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "sprites_2d": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Sprite2dDrawCmd"
+          },
+          "type": "array"
+        },
+        "tick": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tile_chunks_2d": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/TileChunk2d"
+          },
+          "type": "array"
+        },
+        "transparent_draws": {
+          "items": {
+            "$ref": "#/$defs/DrawItem"
+          },
+          "type": "array"
+        },
+        "ui_primitives": {
+          "items": {
+            "$ref": "#/$defs/UiDrawCmd"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tick",
+        "alpha",
+        "camera",
+        "environment",
+        "opaque_draws",
+        "transparent_draws",
+        "skin_matrices",
+        "ui_primitives",
+        "debug_primitives"
+      ],
+      "type": "object"
+    },
+    "Severity": {
+      "enum": [
+        "info",
+        "warning",
+        "error"
+      ],
+      "type": "string"
+    },
+    "Sprite2dDrawCmd": {
+      "description": "First-class 2D / HD-2D sprite draw command (`ADR-008`).",
+      "properties": {
+        "color_rgba": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "pixel_snap": {
+          "type": "boolean"
+        },
+        "position_xy": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "size_xy": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "texture": {
+          "$ref": "#/$defs/AssetGuid"
+        },
+        "uv_rect": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "y_sort_key": {
+          "format": "float",
+          "type": "number"
+        },
+        "z_layer": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "position_xy",
+        "size_xy",
+        "uv_rect",
+        "color_rgba",
+        "texture",
+        "z_layer",
+        "y_sort_key",
+        "pixel_snap"
+      ],
+      "type": "object"
+    },
+    "TileChunk2d": {
+      "description": "First-class 2D tile chunk submitted via `RenderFramePacket` (`ADR-008`).",
+      "properties": {
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "origin_xy": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "tile_indices": {
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "tile_size_px": {
+          "format": "float",
+          "type": "number"
+        },
+        "tileset": {
+          "$ref": "#/$defs/AssetGuid"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "z_layer": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "origin_xy",
+        "tile_size_px",
+        "width",
+        "height",
+        "z_layer",
+        "tileset",
+        "tile_indices"
+      ],
+      "type": "object"
+    },
+    "UiDrawCmd": {
+      "description": "Renderer-agnostic 2D UI draw command.",
+      "properties": {
+        "color_rgba": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "layer": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "rect_xywh": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "texture": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AssetGuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "uv_rect": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        }
+      },
+      "required": [
+        "rect_xywh",
+        "uv_rect",
+        "color_rgba",
+        "layer"
+      ],
+      "type": "object"
+    },
+    "WorldSummaryData": {
+      "properties": {
+        "active_scene": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AssetGuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entity_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fixed_dt_sec": {
+          "format": "float",
+          "type": "number"
+        },
+        "seed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state_hash_blake3": {
+          "type": "string"
+        },
+        "tick": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tick",
+        "fixed_dt_sec",
+        "seed",
+        "entity_count",
+        "state_hash_blake3"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/WorldSummaryData",
+      "properties": {
+        "response": {
+          "const": "world_summary",
+          "type": "string"
+        }
+      },
+      "required": [
+        "response"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "entities": {
+          "items": {
+            "$ref": "#/$defs/Handle_EntityTag"
+          },
+          "type": "array"
+        },
+        "response": {
+          "const": "entity_list",
+          "type": "string"
+        }
+      },
+      "required": [
+        "response",
+        "entities"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/EntitySnapshotDto",
+      "properties": {
+        "response": {
+          "const": "entity_snapshot",
+          "type": "string"
+        }
+      },
+      "required": [
+        "response"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "groups": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "object"
+        },
+        "response": {
+          "const": "tuning_params",
+          "type": "string"
+        }
+      },
+      "required": [
+        "response",
+        "groups"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/RenderFramePacket",
+      "properties": {
+        "response": {
+          "const": "frame_packet",
+          "type": "string"
+        }
+      },
+      "required": [
+        "response"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "diagnostic": {
+          "$ref": "#/$defs/Diagnostic"
+        },
+        "response": {
+          "const": "error",
+          "type": "string"
+        }
+      },
+      "required": [
+        "response",
+        "diagnostic"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "QueryResponse"
+}

@@ -1,0 +1,240 @@
+{
+  "$defs": {
+    "AssetGuid": {
+      "description": "128-bit BLAKE3-truncated asset identifier encoded as 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "AssetKind": {
+      "description": "High-level asset classification recorded in `asset_manifest.json`.",
+      "enum": [
+        "mesh",
+        "model",
+        "material_instance",
+        "texture",
+        "shader",
+        "scene",
+        "game_data",
+        "audio_bank",
+        "audio_source",
+        "effect",
+        "font",
+        "other"
+      ],
+      "type": "string"
+    },
+    "AssetManifestEntry": {
+      "description": "Single asset entry in `asset_manifest.json`.",
+      "properties": {
+        "chunks": {
+          "items": {
+            "$ref": "#/$defs/CasChunkSpec"
+          },
+          "type": "array"
+        },
+        "content_blake3": {
+          "type": "string"
+        },
+        "dependencies": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "guid": {
+          "$ref": "#/$defs/AssetGuid"
+        },
+        "kind": {
+          "$ref": "#/$defs/AssetKind"
+        },
+        "logical_path": {
+          "type": "string"
+        },
+        "metrics": {
+          "$ref": "#/$defs/AssetMetrics"
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "guid",
+        "logical_path",
+        "kind",
+        "size_bytes",
+        "content_blake3",
+        "chunks",
+        "tags",
+        "dependencies",
+        "metrics"
+      ],
+      "type": "object"
+    },
+    "AssetMetrics": {
+      "description": "Lightweight automatically extracted physical/GPU metrics per asset.",
+      "properties": {
+        "bone_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "collision_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dimensions_m": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "has_collision": {
+          "type": "boolean"
+        },
+        "mip_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "texture_height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "texture_width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "triangle_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "vertex_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "vram_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "has_collision",
+        "vram_bytes"
+      ],
+      "type": "object"
+    },
+    "CacheCompression": {
+      "description": "Compression codec used in `UBPK` archives and `L3` CAS disk cache (`ADR-010`).",
+      "enum": [
+        "none",
+        "lz4",
+        "zstd"
+      ],
+      "type": "string"
+    },
+    "CasChunkSpec": {
+      "description": "Content-addressed chunk descriptor for streaming/pak integrity verification.",
+      "properties": {
+        "blake3_hex": {
+          "type": "string"
+        },
+        "chunk_index": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "compression": {
+          "$ref": "#/$defs/CacheCompression"
+        },
+        "offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "chunk_index",
+        "offset",
+        "size_bytes",
+        "blake3_hex",
+        "compression"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Canonical deterministic asset manifest ordered by normalized logical path.",
+  "properties": {
+    "entries": {
+      "additionalProperties": {
+        "$ref": "#/$defs/AssetManifestEntry"
+      },
+      "type": "object"
+    },
+    "manifest_revision": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "root_label": {
+      "type": "string"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version",
+    "manifest_revision",
+    "root_label",
+    "entries"
+  ],
+  "title": "AssetManifest",
+  "type": "object"
+}

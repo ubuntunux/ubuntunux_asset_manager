@@ -1,0 +1,241 @@
+{
+  "$defs": {
+    "DescriptorBindingInfo": {
+      "properties": {
+        "binding": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "byte_size": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "descriptor_type": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "set": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "set",
+        "binding",
+        "descriptor_type",
+        "name",
+        "count"
+      ],
+      "type": "object"
+    },
+    "Diagnostic": {
+      "description": "Structured machine-readable diagnostic returned by commands, cookers, and validators.",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "fix_hint": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "metrics": true,
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "target_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "target_path",
+        "message",
+        "metrics",
+        "fix_hint"
+      ],
+      "type": "object"
+    },
+    "InterfaceVarInfo": {
+      "properties": {
+        "component": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "location": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "type_desc": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "location",
+        "component",
+        "name",
+        "type_desc"
+      ],
+      "type": "object"
+    },
+    "Severity": {
+      "enum": [
+        "info",
+        "warning",
+        "error"
+      ],
+      "type": "string"
+    },
+    "ShaderReflection": {
+      "properties": {
+        "descriptors": {
+          "items": {
+            "$ref": "#/$defs/DescriptorBindingInfo"
+          },
+          "type": "array"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/$defs/Diagnostic"
+          },
+          "type": "array"
+        },
+        "entry_point": {
+          "type": "string"
+        },
+        "execution_model": {
+          "type": "string"
+        },
+        "inputs": {
+          "items": {
+            "$ref": "#/$defs/InterfaceVarInfo"
+          },
+          "type": "array"
+        },
+        "outputs": {
+          "items": {
+            "$ref": "#/$defs/InterfaceVarInfo"
+          },
+          "type": "array"
+        },
+        "push_constant_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "push_constant_members": {
+          "items": {
+            "$ref": "#/$defs/StructMemberLayout"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entry_point",
+        "execution_model",
+        "push_constant_bytes",
+        "push_constant_members",
+        "descriptors",
+        "inputs",
+        "outputs",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "StructMemberLayout": {
+      "properties": {
+        "byte_size": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "offset": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type_desc": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "offset",
+        "byte_size",
+        "type_desc"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Full Phase 3 dual-frontend shader compilation & `spirq` reflection suite report.",
+  "properties": {
+    "diagnostics": {
+      "items": {
+        "$ref": "#/$defs/Diagnostic"
+      },
+      "type": "array"
+    },
+    "glsl_modules": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "max_push_constant_bytes": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "reflections": {
+      "items": {
+        "$ref": "#/$defs/ShaderReflection"
+      },
+      "type": "array"
+    },
+    "shaders_compiled": {
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "slang_modules": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "shaders_compiled",
+    "slang_modules",
+    "glsl_modules",
+    "max_push_constant_bytes",
+    "reflections",
+    "diagnostics"
+  ],
+  "title": "Phase3ShaderSuiteReport",
+  "type": "object"
+}

@@ -1,0 +1,34 @@
+{
+  "actors": [
+    {
+      "id": "hero",
+      "mesh_path": "meshes/sample_prop.gltf",
+      "transform": [
+        0.0,
+        0.0,
+        -2.0
+      ]
+    }
+  ],
+  "coord_space": "lh_yup",
+  "hfield_path": "sample_terrain.hfield",
+  "lights": [
+    {
+      "color_rgb": [
+        1.0,
+        0.9,
+        0.7
+      ],
+      "direction": [
+        0.4,
+        0.8,
+        0.4
+      ],
+      "intensity": 1.0,
+      "kind": "directional",
+      "name": "sun"
+    }
+  ],
+  "scene_id": "sample_arena",
+  "schema_version": 2
+}

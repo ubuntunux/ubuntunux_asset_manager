@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Channel-packing recipe (`*.pack.json`) combining AO, Roughness, and Metallic maps into ORM RGBA8.",
+  "properties": {
+    "ao_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "default_ao": {
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "default_metallic": {
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "default_roughness": {
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "metallic_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "roughness_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "OrmPackSpec",
+  "type": "object"
+}

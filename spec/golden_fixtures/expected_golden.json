@@ -1,0 +1,47 @@
+{
+  "coord_space": "lh_yup",
+  "dds": {
+    "dxgi_format_bc7_srgb": 99,
+    "file": "sample_albedo.dds",
+    "header_bytes": 148,
+    "height": 16,
+    "mip_levels": 5,
+    "tail_file": "sample_albedo.tail.dds",
+    "width": 16
+  },
+  "hfield": {
+    "file": "sample_terrain.hfield",
+    "height": 4,
+    "hole_count": 1,
+    "sample_at_1_5_1_5": 3.0,
+    "width": 4
+  },
+  "schema_version": 1,
+  "shaders": {
+    "static_pbr_vert": {
+      "descriptor_count": 1,
+      "push_constant_bytes": 96,
+      "reflect_file": "sample_static_pbr.vert.reflect.json",
+      "spv_blake3": "7cf93fb4b57345231feb2a0d80f4b91ec21a275836c506c4d5df6b945283769e",
+      "spv_file": "sample_static_pbr.vert.spv",
+      "word_count": 533
+    },
+    "tonemap": {
+      "descriptor_count": 2,
+      "push_constant_bytes": 16,
+      "reflect_file": "sample_tonemap.comp.reflect.json",
+      "spv_blake3": "5e309aefbe89ee9a00f63bb013f12c23b6a43b2dc219aa7da79cfe6f518009b5",
+      "spv_file": "sample_tonemap.comp.spv",
+      "word_count": 775
+    }
+  },
+  "ubpk": {
+    "entry_count": 2,
+    "file": "sample_pack.ubpk",
+    "payload_a_blake3": "4981efc599136843c2df87db8001ce6c7f33bff63eb26777c7c9f19c9580c514",
+    "payload_a_len": 31,
+    "payload_a_path": "data/sample_a.json",
+    "size_bytes": 1798,
+    "version": 1
+  }
+}

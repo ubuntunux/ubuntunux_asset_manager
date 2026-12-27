@@ -1,0 +1,40 @@
+#version 450
+
+// 3D Froxel volumetric fog & sun god-ray scattering compute (`Phase 3`, ADR-008).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform FroxelParams {
+    uint grid_x;
+    uint grid_y;
+    uint grid_z;
+    float fog_density;
+    vec4 sun_dir_scatter; // xyz=dir toward sun, w=anisotropy g
+    vec4 fog_color_pad;   // rgb=inscatter tint
+} pc; // 48 bytes <= 128B
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image3D u_froxel_volume;
+
+float hg_phase(float cos_theta, float g) {
+    float g2 = g * g;
+    float denom = pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4), 1.5);
+    return (1.0 - g2) / (12.5663706 * denom);
+}
+
+void main() {
+    uvec3 gid = gl_GlobalInvocationID;
+    if (gid.x >= pc.grid_x || gid.y >= pc.grid_y || gid.z >= pc.grid_z) {
+        return;
+    }
+
+    vec3 uvw = (vec3(gid) + 0.5) / vec3(pc.grid_x, pc.grid_y, pc.grid_z);
+    float height_falloff = exp(-uvw.y * 2.8);
+    float depth_slice = uvw.z * uvw.z;
+    float density = pc.fog_density * height_falloff * (0.25 + 0.75 * depth_slice);
+
+    vec3 ray_dir = normalize(vec3(uvw.xy * 2.0 - 1.0, 1.0));
+    float cos_theta = dot(ray_dir, normalize(pc.sun_dir_scatter.xyz));
+    float phase = hg_phase(cos_theta, clamp(pc.sun_dir_scatter.w, -0.85, 0.85));
+    vec3 inscatter = pc.fog_color_pad.rgb * density * (0.35 + phase * 3.2);
+
+    imageStore(u_froxel_volume, ivec3(gid), vec4(inscatter, density));
+}

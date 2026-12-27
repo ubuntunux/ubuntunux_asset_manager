@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Metadata record for a committed atomic manifest snapshot used by rollback.",
+  "properties": {
+    "entry_count": {
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "manifest_blake3": {
+      "type": "string"
+    },
+    "revision": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "snapshot_file": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "revision",
+    "manifest_blake3",
+    "entry_count",
+    "snapshot_file"
+  ],
+  "title": "ManifestRollbackRecord",
+  "type": "object"
+}

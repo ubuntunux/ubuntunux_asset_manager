@@ -1,0 +1,171 @@
+{
+  "$defs": {
+    "AssetGuid": {
+      "description": "128-bit BLAKE3-truncated asset identifier encoded as 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "GpuPassTimingReport": {
+      "description": "GPU timing entry for a single profiled render pass.",
+      "properties": {
+        "gpu_ms": {
+          "format": "double",
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "gpu_ms"
+      ],
+      "type": "object"
+    },
+    "Handle_EntityTag": {
+      "additionalProperties": false,
+      "properties": {
+        "generation": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "index",
+        "generation"
+      ],
+      "type": "object"
+    },
+    "ScreenSpaceEntityBbox": {
+      "description": "2D screen-space bounding box mapped back to its source `EntityId` (`ADR-011`).",
+      "properties": {
+        "entity": {
+          "$ref": "#/$defs/Handle_EntityTag"
+        },
+        "height": {
+          "format": "float",
+          "type": "number"
+        },
+        "material": {
+          "$ref": "#/$defs/AssetGuid"
+        },
+        "max_depth": {
+          "format": "float",
+          "type": "number"
+        },
+        "mesh": {
+          "$ref": "#/$defs/AssetGuid"
+        },
+        "min_depth": {
+          "format": "float",
+          "type": "number"
+        },
+        "visible": {
+          "type": "boolean"
+        },
+        "width": {
+          "format": "float",
+          "type": "number"
+        },
+        "x": {
+          "format": "float",
+          "type": "number"
+        },
+        "y": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "entity",
+        "mesh",
+        "material",
+        "x",
+        "y",
+        "width",
+        "height",
+        "min_depth",
+        "max_depth",
+        "visible"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Quantitative telemetry emitted by headless/offscreen Vulkan 1.3 rendering (`ADR-011`).",
+  "properties": {
+    "device_name": {
+      "type": "string"
+    },
+    "draw_count": {
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "entity_bboxes": {
+      "items": {
+        "$ref": "#/$defs/ScreenSpaceEntityBbox"
+      },
+      "type": "array"
+    },
+    "height": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "passes": {
+      "items": {
+        "$ref": "#/$defs/GpuPassTimingReport"
+      },
+      "type": "array"
+    },
+    "total_gpu_ms": {
+      "format": "double",
+      "type": "number"
+    },
+    "triangle_count": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "validation_enabled": {
+      "type": "boolean"
+    },
+    "validation_error_count": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "validation_warning_count": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "width": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "width",
+    "height",
+    "device_name",
+    "validation_enabled",
+    "validation_error_count",
+    "validation_warning_count",
+    "total_gpu_ms",
+    "passes",
+    "draw_count",
+    "triangle_count",
+    "entity_bboxes"
+  ],
+  "title": "OffscreenRenderTelemetry",
+  "type": "object"
+}

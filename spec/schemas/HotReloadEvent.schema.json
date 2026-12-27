@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Live asset reload notification sent from `engine_runtime::watcher` via `HotReloadBridge`.",
+  "properties": {
+    "absolute_path": {
+      "type": "string"
+    },
+    "content_blake3": {
+      "type": "string"
+    },
+    "extension": {
+      "type": "string"
+    },
+    "logical_path": {
+      "type": "string"
+    },
+    "sequence": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "sequence",
+    "logical_path",
+    "extension",
+    "content_blake3",
+    "absolute_path"
+  ],
+  "title": "HotReloadEvent",
+  "type": "object"
+}

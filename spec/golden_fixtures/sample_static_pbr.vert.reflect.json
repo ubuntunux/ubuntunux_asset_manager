@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "logical_shader_id": "passes/static_pbr.vert",
+  "frontend": "slang",
+  "stage": "vertex",
+  "source_path": "/mnt/Workspace/GoldenHammer/ubuntunux-engine/crates/forge_cli/../../shaders/slang/passes/static_pbr.slang",
+  "entry_point": "vs_main",
+  "spv_path": "sample_static_pbr.vert.spv",
+  "spv_blake3": "7cf93fb4b57345231feb2a0d80f4b91ec21a275836c506c4d5df6b945283769e",
+  "word_count": 533,
+  "reflection": {
+    "entry_point": "vs_main",
+    "execution_model": "Vertex",
+    "push_constant_bytes": 96,
+    "push_constant_members": [
+      {
+        "name": "camera_relative_model",
+        "offset": 0,
+        "byte_size": 64,
+        "type_desc": "mat4x4<Float { bits: 32 }>"
+      },
+      {
+        "name": "base_color_factor",
+        "offset": 64,
+        "byte_size": 16,
+        "type_desc": "vec4<Float { bits: 32 }>"
+      },
+      {
+        "name": "pbr_params",
+        "offset": 80,
+        "byte_size": 16,
+        "type_desc": "vec4<Float { bits: 32 }>"
+      }
+    ],
+    "descriptors": [
+      {
+        "set": 0,
+        "binding": 0,
+        "descriptor_type": "UniformBuffer",
+        "name": "g_camera",
+        "count": 1,
+        "byte_size": 160
+      }
+    ],
+    "inputs": [
+      {
+        "location": 0,
+        "component": 0,
+        "name": "input.position",
+        "type_desc": "vec3<Float { bits: 32 }>"
+      },
+      {
+        "location": 1,
+        "component": 0,
+        "name": "input.normal",
+        "type_desc": "vec3<Float { bits: 32 }>"
+      },
+      {
+        "location": 2,
+        "component": 0,
+        "name": "input.uv",
+        "type_desc": "vec2<Float { bits: 32 }>"
+      }
+    ],
+    "outputs": [
+      {
+        "location": 0,
+        "component": 0,
+        "name": "entryPointParam_vs_main.cam_rel_pos",
+        "type_desc": "vec3<Float { bits: 32 }>"
+      },
+      {
+        "location": 1,
+        "component": 0,
+        "name": "entryPointParam_vs_main.world_normal",
+        "type_desc": "vec3<Float { bits: 32 }>"
+      },
+      {
+        "location": 2,
+        "component": 0,
+        "name": "entryPointParam_vs_main.uv",
+        "type_desc": "vec2<Float { bits: 32 }>"
+      }
+    ],
+    "diagnostics": []
+  }
+}

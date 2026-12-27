@@ -1,0 +1,83 @@
+{
+  "$defs": {
+    "AssetGuid": {
+      "description": "128-bit BLAKE3-truncated asset identifier encoded as 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "Handle_EntityTag": {
+      "additionalProperties": false,
+      "properties": {
+        "generation": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "index",
+        "generation"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "2D screen-space bounding box mapped back to its source `EntityId` (`ADR-011`).",
+  "properties": {
+    "entity": {
+      "$ref": "#/$defs/Handle_EntityTag"
+    },
+    "height": {
+      "format": "float",
+      "type": "number"
+    },
+    "material": {
+      "$ref": "#/$defs/AssetGuid"
+    },
+    "max_depth": {
+      "format": "float",
+      "type": "number"
+    },
+    "mesh": {
+      "$ref": "#/$defs/AssetGuid"
+    },
+    "min_depth": {
+      "format": "float",
+      "type": "number"
+    },
+    "visible": {
+      "type": "boolean"
+    },
+    "width": {
+      "format": "float",
+      "type": "number"
+    },
+    "x": {
+      "format": "float",
+      "type": "number"
+    },
+    "y": {
+      "format": "float",
+      "type": "number"
+    }
+  },
+  "required": [
+    "entity",
+    "mesh",
+    "material",
+    "x",
+    "y",
+    "width",
+    "height",
+    "min_depth",
+    "max_depth",
+    "visible"
+  ],
+  "title": "ScreenSpaceEntityBbox",
+  "type": "object"
+}

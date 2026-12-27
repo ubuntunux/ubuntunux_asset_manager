@@ -1,0 +1,30 @@
+{
+  "colliders": [
+    {
+      "height": 1.75,
+      "layer": "default",
+      "radius": 0.5,
+      "shape": "capsule"
+    }
+  ],
+  "material_slots": [
+    {
+      "material_path": "sample_prop.matinst",
+      "slot": "body"
+    }
+  ],
+  "mesh_path": "meshes/sample_prop.gltf",
+  "name": "sample_prop",
+  "schema_version": 2,
+  "sockets": [
+    {
+      "bone": "hand_r",
+      "name": "hand_r_weapon",
+      "offset": [
+        0.0,
+        0.2,
+        0.4
+      ]
+    }
+  ]
+}

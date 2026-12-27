@@ -1,0 +1,75 @@
+{
+  "$defs": {
+    "AssetGuid": {
+      "description": "128-bit BLAKE3-truncated asset identifier encoded as 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "First-class 2D / HD-2D sprite draw command (`ADR-008`).",
+  "properties": {
+    "color_rgba": {
+      "items": {
+        "format": "float",
+        "type": "number"
+      },
+      "maxItems": 4,
+      "minItems": 4,
+      "type": "array"
+    },
+    "pixel_snap": {
+      "type": "boolean"
+    },
+    "position_xy": {
+      "items": {
+        "format": "float",
+        "type": "number"
+      },
+      "maxItems": 2,
+      "minItems": 2,
+      "type": "array"
+    },
+    "size_xy": {
+      "items": {
+        "format": "float",
+        "type": "number"
+      },
+      "maxItems": 2,
+      "minItems": 2,
+      "type": "array"
+    },
+    "texture": {
+      "$ref": "#/$defs/AssetGuid"
+    },
+    "uv_rect": {
+      "items": {
+        "format": "float",
+        "type": "number"
+      },
+      "maxItems": 4,
+      "minItems": 4,
+      "type": "array"
+    },
+    "y_sort_key": {
+      "format": "float",
+      "type": "number"
+    },
+    "z_layer": {
+      "format": "int32",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "position_xy",
+    "size_xy",
+    "uv_rect",
+    "color_rgba",
+    "texture",
+    "z_layer",
+    "y_sort_key",
+    "pixel_snap"
+  ],
+  "title": "Sprite2dDrawCmd",
+  "type": "object"
+}

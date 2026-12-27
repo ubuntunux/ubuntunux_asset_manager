@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Schema-described tuning parameter surfaced to CLI, MCP, and `studio_web`.",
+  "properties": {
+    "default_value": true,
+    "description": {
+      "type": "string"
+    },
+    "group": {
+      "type": "string"
+    },
+    "key": {
+      "type": "string"
+    },
+    "max_value": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "min_value": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "group",
+    "key",
+    "default_value",
+    "description"
+  ],
+  "title": "TuningParamDescriptor",
+  "type": "object"
+}

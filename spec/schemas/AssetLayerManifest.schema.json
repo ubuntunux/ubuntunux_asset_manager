@@ -1,0 +1,78 @@
+{
+  "$defs": {
+    "AssetLayerKind": {
+      "description": "Role of an asset layer in the overlay stack (`ADR-012`).",
+      "enum": [
+        "engine",
+        "game"
+      ],
+      "type": "string"
+    },
+    "AssetLayerMount": {
+      "description": "Maps a logical VFS prefix (e.g. `\"assets\"`) to a relative directory within a layer.",
+      "properties": {
+        "dir": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "prefix",
+        "dir"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Pure data descriptor (`asset_layer.json`) declaring an asset layer's identity,\nowned mount prefixes, parent layers, and explicitly permitted overrides (`ADR-012`).\n\nUnknown fields are ignored to preserve additive-only schema evolution.",
+  "properties": {
+    "allowed_overrides": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "kind": {
+      "$ref": "#/$defs/AssetLayerKind"
+    },
+    "layer_id": {
+      "type": "string"
+    },
+    "mounts": {
+      "items": {
+        "$ref": "#/$defs/AssetLayerMount"
+      },
+      "type": "array"
+    },
+    "parents": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "source_dir": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "layer_id",
+    "kind",
+    "mounts"
+  ],
+  "title": "AssetLayerManifest",
+  "type": "object"
+}

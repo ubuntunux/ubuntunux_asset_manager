@@ -1,0 +1,8 @@
+{
+  "material_name": "slang/passes/static_pbr",
+  "material_parameters": {
+    "textureBase": "sample_albedo.dds"
+  },
+  "schema_version": 2,
+  "shader": "passes/static_pbr"
+}

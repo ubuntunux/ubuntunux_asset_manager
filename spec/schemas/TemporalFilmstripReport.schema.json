@@ -1,0 +1,200 @@
+{
+  "$defs": {
+    "AovDebugMode": {
+      "description": "Debug AOV visualization mode applied during `capture-filmstrip` (`ADR-011`).",
+      "enum": [
+        "lit",
+        "depth",
+        "entity_id_mask",
+        "wireframe_bbox"
+      ],
+      "type": "string"
+    },
+    "AssetGuid": {
+      "description": "128-bit BLAKE3-truncated asset identifier encoded as 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "FilmstripTileMeta": {
+      "description": "Per-tile metadata stamped onto a `3×4` `TemporalFilmstrip` contact sheet.",
+      "properties": {
+        "col": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "entity_bboxes": {
+          "items": {
+            "$ref": "#/$defs/ScreenSpaceEntityBbox"
+          },
+          "type": "array"
+        },
+        "input_label": {
+          "type": "string"
+        },
+        "row": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "speed_mps": {
+          "format": "float",
+          "type": "number"
+        },
+        "tick": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tile_index": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tile_index",
+        "row",
+        "col",
+        "tick",
+        "input_label",
+        "speed_mps",
+        "entity_bboxes"
+      ],
+      "type": "object"
+    },
+    "Handle_EntityTag": {
+      "additionalProperties": false,
+      "properties": {
+        "generation": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "index",
+        "generation"
+      ],
+      "type": "object"
+    },
+    "ScreenSpaceEntityBbox": {
+      "description": "2D screen-space bounding box mapped back to its source `EntityId` (`ADR-011`).",
+      "properties": {
+        "entity": {
+          "$ref": "#/$defs/Handle_EntityTag"
+        },
+        "height": {
+          "format": "float",
+          "type": "number"
+        },
+        "material": {
+          "$ref": "#/$defs/AssetGuid"
+        },
+        "max_depth": {
+          "format": "float",
+          "type": "number"
+        },
+        "mesh": {
+          "$ref": "#/$defs/AssetGuid"
+        },
+        "min_depth": {
+          "format": "float",
+          "type": "number"
+        },
+        "visible": {
+          "type": "boolean"
+        },
+        "width": {
+          "format": "float",
+          "type": "number"
+        },
+        "x": {
+          "format": "float",
+          "type": "number"
+        },
+        "y": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "entity",
+        "mesh",
+        "material",
+        "x",
+        "y",
+        "width",
+        "height",
+        "min_depth",
+        "max_depth",
+        "visible"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Summary report emitted alongside a `TemporalFilmstrip` PNG (`ADR-011`).",
+  "properties": {
+    "aov_mode": {
+      "$ref": "#/$defs/AovDebugMode"
+    },
+    "cols": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "out_png": {
+      "type": "string"
+    },
+    "rows": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "sheet_height": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "sheet_width": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "tiles": {
+      "items": {
+        "$ref": "#/$defs/FilmstripTileMeta"
+      },
+      "type": "array"
+    },
+    "validation_error_count": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "validation_warning_count": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "cols",
+    "rows",
+    "sheet_width",
+    "sheet_height",
+    "aov_mode",
+    "out_png",
+    "validation_error_count",
+    "validation_warning_count",
+    "tiles"
+  ],
+  "title": "TemporalFilmstripReport",
+  "type": "object"
+}

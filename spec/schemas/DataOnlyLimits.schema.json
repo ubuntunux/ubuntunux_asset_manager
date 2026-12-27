@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Data-only security limits enforced across streaming, pak, and L3 cache layers (`ADR-007`).",
+  "properties": {
+    "forbidden_extensions": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "max_asset_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "max_chunk_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "max_manifest_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "max_asset_bytes",
+    "max_manifest_bytes",
+    "max_chunk_bytes",
+    "forbidden_extensions"
+  ],
+  "title": "DataOnlyLimits",
+  "type": "object"
+}

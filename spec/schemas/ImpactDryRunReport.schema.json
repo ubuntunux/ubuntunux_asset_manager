@@ -1,0 +1,68 @@
+{
+  "$defs": {
+    "BrokenReference": {
+      "description": "Missing asset reference reported by DAG validation or impact dry-runs.",
+      "properties": {
+        "missing_target": {
+          "type": "string"
+        },
+        "source_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_path",
+        "missing_target"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Dry-run impact analysis across the multi-hop reverse dependency DAG.",
+  "properties": {
+    "broken_references": {
+      "items": {
+        "$ref": "#/$defs/BrokenReference"
+      },
+      "type": "array"
+    },
+    "direct_dependents": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "impacted_count": {
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "impacted_vram_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "target_paths": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "transitive_dependents": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "target_paths",
+    "direct_dependents",
+    "transitive_dependents",
+    "broken_references",
+    "impacted_vram_bytes",
+    "impacted_count"
+  ],
+  "title": "ImpactDryRunReport",
+  "type": "object"
+}

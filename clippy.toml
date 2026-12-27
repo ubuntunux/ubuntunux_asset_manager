@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "Keep Layer 0/1 deterministic; explicitly #[allow(clippy::disallowed_methods)] only in Layer 2/3 profiling or CLI wall-clock timers." },
+    { path = "std::time::SystemTime::now", reason = "Keep Layer 0/1 deterministic; explicitly #[allow(clippy::disallowed_methods)] only in Layer 2/3 IO/logging." },
+]

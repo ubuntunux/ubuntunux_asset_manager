@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ubuntunux-engine · Live Tuning Studio</title>
+<style>
+  :root {
+    --bg: #0f131a; --panel: #171d27; --border: #283244; --text: #e6ecf5;
+    --muted: #8ea0b8; --accent: #f2b834; --ok: #42c680; --warn: #f59e0b; --err: #ef4444; --blue: #4a9cf5;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; background: #121721; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  header h1 { margin: 0; font-size: 16px; color: var(--accent); letter-spacing: 0.4px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 99px; font-size: 11px; font-weight: 600; background: #222c3c; color: var(--muted); }
+  .pill.live { background: rgba(66,198,128,0.16); color: var(--ok); }
+  .pill.gold { background: rgba(242,184,52,0.16); color: var(--accent); }
+  nav { display: flex; gap: 8px; flex-wrap: wrap; }
+  nav button { background: var(--panel); color: var(--text); border: 1px solid var(--border); padding: 7px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 13px; }
+  nav button.active { background: var(--accent); color: #141820; border-color: var(--accent); }
+  main { padding: 18px 20px; max-width: 1440px; margin: 0 auto; }
+  .view { display: none; } .view.active { display: block; }
+  .grid { display: grid; gap: 14px; } .g2 { grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 14px; color: var(--accent); }
+  .slider-row { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid #202938; }
+  .slider-row:last-child { border-bottom: none; margin-bottom: 0; }
+  .slider-head { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; }
+  .slider-head code { color: var(--blue); }
+  .slider-desc { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  .preset-card { cursor: pointer; border: 2px solid var(--border); transition: border-color 0.15s; }
+  .preset-card.active { border-color: var(--accent); background: #1c2432; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .kpis { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; min-width: 140px; }
+  .kpi .val { font-size: 20px; font-weight: 700; color: var(--accent); }
+  .kpi .lbl { font-size: 11px; color: var(--muted); }
+  .bar-bg { background: #0c1016; border-radius: 4px; height: 10px; width: 100%; overflow: hidden; }
+  .bar-fg { background: var(--accent); height: 100%; }
+  canvas { background: #0c1016; border: 1px solid var(--border); border-radius: 6px; width: 100%; max-width: 580px; cursor: crosshair; }
+  pre { background: #0c1016; border: 1px solid var(--border); border-radius: 6px; padding: 10px; overflow: auto; max-height: 280px; font-size: 11px; color: #b7c8e0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1 id="studio-title">ubuntunux-engine · Live Studio</h1>
+    <span id="ws-status" class="pill">OFFLINE SNAPSHOT</span>
+    <span id="gen-badge" class="pill gold">gen 0</span>
+  </div>
+  <nav>
+    <button data-tab="tuning" class="active">1. Live Tuning Sliders</button>
+    <button data-tab="curves">2. Curve Editor</button>
+    <button data-tab="presets">3. A/B Preset Board</button>
+    <button data-tab="reports">4. Balance · Perf · Data Atlas</button>
+  </nav>
+</header>
+<main>
+  <section id="tab-tuning" class="view active">
+    <div id="tuning-groups" class="grid g2"></div>
+  </section>
+  <section id="tab-curves" class="view">
+    <div id="curve-cards" class="grid g2"></div>
+  </section>
+  <section id="tab-presets" class="view">
+    <div id="preset-cards" class="grid g2"></div>
+    <div class="card" style="margin-top:14px">
+      <h2>Side-by-Side Parameter Diff</h2>
+      <table id="preset-diff"><thead><tr><th>Param</th><th>Current</th><th>Preset Values</th></tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+  <section id="tab-reports" class="view">
+    <div class="kpis" id="report-kpis"></div>
+    <div class="grid g2">
+      <div class="card"><h2>Balance Distribution</h2><div id="balance-bars"></div></div>
+      <div class="card"><h2>Raw Reports Telemetry (JSON)</h2><pre id="reports-json"></pre></div>
+    </div>
+  </section>
+</main>
+<script>
+let STATE = __STUDIO_INITIAL_STATE__;
+let ws = null;
+
+function sendWs(msg) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(msg));
+  }
+}
+
+function getParamVal(group, key, fallback) {
+  const g = (STATE.tuning && STATE.tuning.groups && STATE.tuning.groups[group]) || {};
+  return g[key] !== undefined ? g[key] : fallback;
+}
+
+function setLocalParam(group, key, value, gen) {
+  STATE.tuning = STATE.tuning || { generation: 0, groups: {} };
+  STATE.tuning.groups[group] = STATE.tuning.groups[group] || {};
+  STATE.tuning.groups[group][key] = value;
+  if (gen !== undefined) { STATE.generation = gen; STATE.tuning.generation = gen; }
+  document.getElementById('gen-badge').textContent = 'gen ' + STATE.generation;
+}
+
+function renderAll() {
+  document.getElementById('studio-title').textContent = STATE.title || 'ubuntunux-engine · Live Studio';
+  document.getElementById('gen-badge').textContent = 'gen ' + (STATE.generation || 0);
+  renderTuning();
+  renderCurves();
+  renderPresets();
+  renderReports();
+}
+
+function renderTuning() {
+  const root = document.getElementById('tuning-groups');
+  const byGroup = {};
+  (STATE.descriptors || []).forEach(d => { (byGroup[d.group] = byGroup[d.group] || []).push(d); });
+  root.innerHTML = '';
+  Object.keys(byGroup).sort().forEach(group => {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerHTML = '<h2>' + group + '</h2>';
+    byGroup[group].forEach(d => {
+      const cur = getParamVal(d.group, d.key, d.default_value);
+      const row = document.createElement('div');
+      row.className = 'slider-row';
+      const valSpan = document.createElement('strong');
+      valSpan.textContent = typeof cur === 'number' ? cur.toFixed(3) : String(cur);
+      const head = document.createElement('div');
+      head.className = 'slider-head';
+      head.innerHTML = '<span><code>' + d.key + '</code></span>';
+      head.appendChild(valSpan);
+      row.appendChild(head);
+      if (typeof d.default_value === 'number') {
+        const inp = document.createElement('input');
+        inp.type = 'range';
+        inp.min = d.min_value !== null && d.min_value !== undefined ? d.min_value : 0;
+        inp.max = d.max_value !== null && d.max_value !== undefined ? d.max_value : Math.max(1, d.default_value * 2);
+        inp.step = ((Number(inp.max) - Number(inp.min)) / 100).toFixed(4);
+        inp.value = cur;
+        inp.oninput = () => {
+          const v = parseFloat(inp.value);
+          valSpan.textContent = v.toFixed(3);
+          setLocalParam(d.group, d.key, v);
+          sendWs({ type: 'set_param', group: d.group, key: d.key, value: v });
+        };
+        row.appendChild(inp);
+      } else {
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.checked = Boolean(cur);
+        chk.onchange = () => {
+          setLocalParam(d.group, d.key, chk.checked);
+          sendWs({ type: 'set_param', group: d.group, key: d.key, value: chk.checked });
+        };
+        row.appendChild(chk);
+      }
+      const desc = document.createElement('div');
+      desc.className = 'slider-desc';
+      desc.textContent = d.description || '';
+      row.appendChild(desc);
+      card.appendChild(row);
+    });
+    root.appendChild(card);
+  });
+}
+
+function renderCurves() {
+  const root = document.getElementById('curve-cards');
+  root.innerHTML = '';
+  (STATE.curves || []).forEach(curve => {
+    const card = document.createElement('div');
+    card.className = 'card';
+    const title = document.createElement('h2');
+    title.textContent = curve.label + ' (' + curve.id + ')';
+    const canvas = document.createElement('canvas');
+    canvas.width = 520; canvas.height = 240;
+    const readout = document.createElement('div');
+    readout.className = 'slider-desc';
+    const draw = () => {
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.strokeStyle = '#202938'; ctx.lineWidth = 1;
+      for (let i = 1; i < 4; i++) {
+        const gy = (canvas.height / 4) * i;
+        ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(canvas.width, gy); ctx.stroke();
+      }
+      const pts = curve.points || [];
+      if (pts.length) {
+        ctx.strokeStyle = '#f2b834'; ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          const px = 20 + p.x * (canvas.width - 40);
+          const py = canvas.height - 20 - (p.y / 2.0) * (canvas.height - 40);
+          if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+        pts.forEach(p => {
+          const px = 20 + p.x * (canvas.width - 40);
+          const py = canvas.height - 20 - (p.y / 2.0) * (canvas.height - 40);
+          ctx.fillStyle = '#4a9cf5'; ctx.beginPath(); ctx.arc(px, py, 6, 0, Math.PI * 2); ctx.fill();
+        });
+      }
+      readout.textContent = 'Points: ' + pts.map(p => '(' + p.x.toFixed(2) + ', ' + p.y.toFixed(2) + ')').join('  ');
+    };
+    let dragIdx = -1;
+    canvas.onmousedown = e => {
+      const r = canvas.getBoundingClientRect();
+      const mx = (e.clientX - r.left) * (canvas.width / r.width);
+      const my = (e.clientY - r.top) * (canvas.height / r.height);
+      (curve.points || []).forEach((p, idx) => {
+        const px = 20 + p.x * (canvas.width - 40);
+        const py = canvas.height - 20 - (p.y / 2.0) * (canvas.height - 40);
+        if (Math.hypot(mx - px, my - py) < 16) dragIdx = idx;
+      });
+    };
+    canvas.onmousemove = e => {
+      if (dragIdx < 0) return;
+      const r = canvas.getBoundingClientRect();
+      const mx = (e.clientX - r.left) * (canvas.width / r.width);
+      const my = (e.clientY - r.top) * (canvas.height / r.height);
+      curve.points[dragIdx].x = Math.min(1, Math.max(0, (mx - 20) / (canvas.width - 40)));
+      curve.points[dragIdx].y = Math.min(2, Math.max(0, ((canvas.height - 20 - my) / (canvas.height - 40)) * 2.0));
+      draw();
+    };
+    canvas.onmouseup = () => {
+      if (dragIdx >= 0) {
+        dragIdx = -1;
+        curve.points.sort((a, b) => a.x - b.x);
+        draw();
+        sendWs({ type: 'update_curve', id: curve.id, points: curve.points });
+      }
+    };
+    draw();
+    card.appendChild(title); card.appendChild(canvas); card.appendChild(readout);
+    root.appendChild(card);
+  });
+}
+
+function renderPresets() {
+  const root = document.getElementById('preset-cards');
+  root.innerHTML = '';
+  (STATE.presets || []).forEach(p => {
+    const card = document.createElement('div');
+    card.className = 'card preset-card' + (STATE.active_preset === p.id ? ' active' : '');
+    card.innerHTML = '<h2>' + p.label + (STATE.active_preset === p.id ? ' · ACTIVE' : '') + '</h2><p style="font-size:12px;color:var(--muted)">' + p.description + '</p>';
+    card.onclick = () => {
+      STATE.active_preset = p.id;
+      Object.entries(p.values || {}).forEach(([g, kvs]) => Object.entries(kvs).forEach(([k, v]) => setLocalParam(g, k, v)));
+      renderAll();
+      sendWs({ type: 'apply_preset', preset_id: p.id });
+    };
+    root.appendChild(card);
+  });
+  const tbody = document.querySelector('#preset-diff tbody');
+  tbody.innerHTML = '';
+  (STATE.descriptors || []).forEach(d => {
+    const tr = document.createElement('tr');
+    const cur = getParamVal(d.group, d.key, d.default_value);
+    const cols = (STATE.presets || []).map(p => p.id + '=' + JSON.stringify(((p.values || {})[d.group] || {})[d.key])).join(' | ');
+    tr.innerHTML = '<td><code>' + d.group + '.' + d.key + '</code></td><td>' + JSON.stringify(cur) + '</td><td>' + cols + '</td>';
+    tbody.appendChild(tr);
+  });
+}
+
+function renderReports() {
+  const rep = STATE.reports || {};
+  const atlas = rep.atlas_summary || {};
+  const bal = rep.balance || {};
+  const perf = rep.perf || {};
+  const kpis = [
+    ['Indexed Assets', atlas.total_assets ?? '-'],
+    ['Broken Refs', atlas.broken_references ?? 0],
+    ['GPU Frame', perf.avg_gpu_ms !== undefined ? perf.avg_gpu_ms.toFixed(3) + ' ms' : '-'],
+    ['Golden SSIM', perf.golden_ssim !== undefined ? perf.golden_ssim.toFixed(4) : '-'],
+    ['FPS', perf.avg_fps !== undefined ? perf.avg_fps.toFixed(1) : '-'],
+  ];
+  document.getElementById('report-kpis').innerHTML = kpis.map(([l, v]) => '<div class="kpi"><div class="val">' + v + '</div><div class="lbl">' + l + '</div></div>').join('');
+  const bars = document.getElementById('balance-bars');
+  bars.innerHTML = '';
+  Object.entries(bal.action_distribution || bal.routes || {}).forEach(([k, v]) => {
+    const pct = typeof v === 'number' ? Math.min(100, v <= 1 ? v * 100 : v) : (v.win_rate || 0) * 100;
+    bars.innerHTML += '<div style="margin-bottom:8px;font-size:12px"><div>' + k + ' (' + pct.toFixed(1) + '%)</div><div class="bar-bg"><div class="bar-fg" style="width:' + pct.toFixed(1) + '%"></div></div></div>';
+  });
+  document.getElementById('reports-json').textContent = JSON.stringify(rep, null, 2);
+}
+
+document.querySelectorAll('nav button').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+  };
+});
+
+function connectWs() {
+  if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(proto + '//' + location.host + '/ws');
+  ws.onopen = () => {
+    const s = document.getElementById('ws-status');
+    s.textContent = 'WS CONNECTED'; s.classList.add('live');
+  };
+  ws.onmessage = ev => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'state_snapshot') { STATE = msg.state; renderAll(); }
+    else if (msg.type === 'param_updated') { setLocalParam(msg.group, msg.key, msg.value, msg.generation); renderPresets(); }
+    else if (msg.type === 'curve_updated') {
+      STATE.generation = msg.generation;
+      const c = (STATE.curves || []).find(x => x.id === msg.id);
+      if (c) c.points = msg.points;
+      renderAll();
+    } else if (msg.type === 'preset_applied') {
+      STATE.generation = msg.generation;
+      STATE.active_preset = msg.preset_id;
+      STATE.tuning = msg.tuning;
+      renderAll();
+    }
+  };
+  ws.onclose = () => {
+    const s = document.getElementById('ws-status');
+    s.textContent = 'DISCONNECTED'; s.classList.remove('live');
+  };
+}
+
+renderAll();
+connectWs();
+</script>
+</body>
+</html>

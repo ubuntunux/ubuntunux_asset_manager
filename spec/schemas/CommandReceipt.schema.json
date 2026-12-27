@@ -1,0 +1,97 @@
+{
+  "$defs": {
+    "Diagnostic": {
+      "description": "Structured machine-readable diagnostic returned by commands, cookers, and validators.",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "fix_hint": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "metrics": true,
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "target_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "target_path",
+        "message",
+        "metrics",
+        "fix_hint"
+      ],
+      "type": "object"
+    },
+    "Handle_EntityTag": {
+      "additionalProperties": false,
+      "properties": {
+        "generation": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "index",
+        "generation"
+      ],
+      "type": "object"
+    },
+    "Severity": {
+      "enum": [
+        "info",
+        "warning",
+        "error"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Result receipt for executing a single `EngineCommand`.",
+  "properties": {
+    "applied": {
+      "type": "boolean"
+    },
+    "command_index": {
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "diagnostics": {
+      "items": {
+        "$ref": "#/$defs/Diagnostic"
+      },
+      "type": "array"
+    },
+    "spawned_entity": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Handle_EntityTag"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "command_index",
+    "applied",
+    "diagnostics"
+  ],
+  "title": "CommandReceipt",
+  "type": "object"
+}

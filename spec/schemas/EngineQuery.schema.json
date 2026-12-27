@@ -1,0 +1,104 @@
+{
+  "$defs": {
+    "Handle_EntityTag": {
+      "additionalProperties": false,
+      "properties": {
+        "generation": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "index",
+        "generation"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Unified read-only query shared by CLI, editor, tests, and AI MCP clients.",
+  "oneOf": [
+    {
+      "properties": {
+        "query": {
+          "const": "world_summary",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "query": {
+          "const": "list_entities",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "entity": {
+          "$ref": "#/$defs/Handle_EntityTag"
+        },
+        "query": {
+          "const": "inspect_entity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query",
+        "entity"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "query": {
+          "const": "get_tuning_params",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "alpha": {
+          "format": "float",
+          "type": "number"
+        },
+        "query": {
+          "const": "capture_frame_packet",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query",
+        "alpha"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "EngineQuery"
+}

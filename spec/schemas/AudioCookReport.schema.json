@@ -1,0 +1,167 @@
+{
+  "$defs": {
+    "AudioTelemetryReport": {
+      "description": "Measured acoustic telemetry for an audio buffer (`Phase 1-B`).",
+      "properties": {
+        "channels": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "crest_factor_db": {
+          "format": "float",
+          "type": "number"
+        },
+        "dc_offset": {
+          "format": "float",
+          "type": "number"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/$defs/Diagnostic"
+          },
+          "type": "array"
+        },
+        "duration_sec": {
+          "format": "float",
+          "type": "number"
+        },
+        "high_band_ratio": {
+          "format": "float",
+          "type": "number"
+        },
+        "integrated_lufs": {
+          "format": "float",
+          "type": "number"
+        },
+        "loop_zero_crossing_error": {
+          "format": "float",
+          "type": "number"
+        },
+        "low_band_ratio": {
+          "format": "float",
+          "type": "number"
+        },
+        "mid_band_ratio": {
+          "format": "float",
+          "type": "number"
+        },
+        "rms_dbfs": {
+          "format": "float",
+          "type": "number"
+        },
+        "sample_rate": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "true_peak_dbtp": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "sample_rate",
+        "channels",
+        "duration_sec",
+        "integrated_lufs",
+        "true_peak_dbtp",
+        "rms_dbfs",
+        "crest_factor_db",
+        "dc_offset",
+        "low_band_ratio",
+        "mid_band_ratio",
+        "high_band_ratio",
+        "loop_zero_crossing_error",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "Diagnostic": {
+      "description": "Structured machine-readable diagnostic returned by commands, cookers, and validators.",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "fix_hint": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "metrics": true,
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "target_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "target_path",
+        "message",
+        "metrics",
+        "fix_hint"
+      ],
+      "type": "object"
+    },
+    "Severity": {
+      "enum": [
+        "info",
+        "warning",
+        "error"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Output summary produced by cooking a [`HybridAudioBankSpec`].",
+  "properties": {
+    "after": {
+      "$ref": "#/$defs/AudioTelemetryReport"
+    },
+    "bank_id": {
+      "type": "string"
+    },
+    "before": {
+      "$ref": "#/$defs/AudioTelemetryReport"
+    },
+    "cooked_bank_path": {
+      "type": "string"
+    },
+    "cooked_ogg_path": {
+      "type": "string"
+    },
+    "gain_applied_db": {
+      "format": "float",
+      "type": "number"
+    },
+    "layer_count": {
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "waveform_peaks": {
+      "items": {
+        "format": "float",
+        "type": "number"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "bank_id",
+    "cooked_ogg_path",
+    "cooked_bank_path",
+    "layer_count",
+    "gain_applied_db",
+    "before",
+    "after",
+    "waveform_peaks"
+  ],
+  "title": "AudioCookReport",
+  "type": "object"
+}

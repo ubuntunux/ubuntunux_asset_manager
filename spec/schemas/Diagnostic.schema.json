@@ -1,0 +1,42 @@
+{
+  "$defs": {
+    "Severity": {
+      "enum": [
+        "info",
+        "warning",
+        "error"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Structured machine-readable diagnostic returned by commands, cookers, and validators.",
+  "properties": {
+    "code": {
+      "type": "string"
+    },
+    "fix_hint": {
+      "type": "string"
+    },
+    "message": {
+      "type": "string"
+    },
+    "metrics": true,
+    "severity": {
+      "$ref": "#/$defs/Severity"
+    },
+    "target_path": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "code",
+    "severity",
+    "target_path",
+    "message",
+    "metrics",
+    "fix_hint"
+  ],
+  "title": "Diagnostic",
+  "type": "object"
+}

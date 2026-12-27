@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "logical_shader_id": "passes/tonemap_luma.comp",
+  "frontend": "glsl",
+  "stage": "compute",
+  "source_path": "/mnt/Workspace/GoldenHammer/ubuntunux-engine/crates/forge_cli/../../shaders/glsl/postfx/tonemap_luma.comp",
+  "entry_point": "main",
+  "spv_path": "sample_tonemap.comp.spv",
+  "spv_blake3": "5e309aefbe89ee9a00f63bb013f12c23b6a43b2dc219aa7da79cfe6f518009b5",
+  "word_count": 775,
+  "reflection": {
+    "entry_point": "main",
+    "execution_model": "GLCompute",
+    "push_constant_bytes": 16,
+    "push_constant_members": [
+      {
+        "name": "exposure",
+        "offset": 0,
+        "byte_size": 4,
+        "type_desc": "Float { bits: 32 }"
+      },
+      {
+        "name": "gamma",
+        "offset": 4,
+        "byte_size": 4,
+        "type_desc": "Float { bits: 32 }"
+      },
+      {
+        "name": "width",
+        "offset": 8,
+        "byte_size": 4,
+        "type_desc": "Integer { bits: 32, is_signed: false }"
+      },
+      {
+        "name": "height",
+        "offset": 12,
+        "byte_size": 4,
+        "type_desc": "Integer { bits: 32, is_signed: false }"
+      }
+    ],
+    "descriptors": [
+      {
+        "set": 0,
+        "binding": 0,
+        "descriptor_type": "StorageImage(ReadOnly)",
+        "name": "u_src",
+        "count": 1,
+        "byte_size": null
+      },
+      {
+        "set": 0,
+        "binding": 1,
+        "descriptor_type": "StorageImage(WriteOnly)",
+        "name": "u_dst",
+        "count": 1,
+        "byte_size": null
+      }
+    ],
+    "inputs": [],
+    "outputs": [],
+    "diagnostics": []
+  }
+}

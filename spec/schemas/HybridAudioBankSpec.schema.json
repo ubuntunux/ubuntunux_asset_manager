@@ -1,0 +1,82 @@
+{
+  "$defs": {
+    "AudioLayerKind": {
+      "description": "Audio layer source category for hybrid `.bank` synthesis (`ADR-003`).",
+      "enum": [
+        "transient_foley",
+        "super_collider_nrt"
+      ],
+      "type": "string"
+    },
+    "AudioLayerSpec": {
+      "description": "Single audio layer entry inside a [`HybridAudioBankSpec`].",
+      "properties": {
+        "gain_db": {
+          "default": 0.0,
+          "format": "float",
+          "type": "number"
+        },
+        "kind": {
+          "$ref": "#/$defs/AudioLayerKind"
+        },
+        "offset_ms": {
+          "default": 0.0,
+          "format": "float",
+          "type": "number"
+        },
+        "params": {
+          "description": "Optional JSON parameters passed to SuperCollider NRT via `SC_PARAMS_JSON`."
+        },
+        "source_path": {
+          "description": "Relative path to `.wav`/`.ogg` (for Foley) or `.scd` recipe (for SuperCollider NRT).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "source_path"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Hybrid audio bank recipe combining recorded/procedural Foley with SuperCollider `.scd` NRT.",
+  "properties": {
+    "bank_id": {
+      "type": "string"
+    },
+    "category": {
+      "description": "Optional acoustic critic category (`ambient`, `creature`, `vocal`, `sfx`, `ui`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "layers": {
+      "items": {
+        "$ref": "#/$defs/AudioLayerSpec"
+      },
+      "type": "array"
+    },
+    "looping": {
+      "type": "boolean"
+    },
+    "target_lufs": {
+      "format": "float",
+      "type": "number"
+    },
+    "true_peak_ceiling_dbtp": {
+      "format": "float",
+      "type": "number"
+    }
+  },
+  "required": [
+    "bank_id",
+    "looping",
+    "target_lufs",
+    "true_peak_ceiling_dbtp",
+    "layers"
+  ],
+  "title": "HybridAudioBankSpec",
+  "type": "object"
+}

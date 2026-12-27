@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Early Look-Dev post-processing controls (`Phase 3`, ACES/auto-exposure/16-bit pixel art/DoF).",
+  "properties": {
+    "auto_exposure_enabled": {
+      "type": "boolean"
+    },
+    "dof_aperture": {
+      "format": "float",
+      "type": "number"
+    },
+    "dof_focus_depth_rev_z": {
+      "format": "float",
+      "type": "number"
+    },
+    "edge_outline_strength": {
+      "format": "float",
+      "type": "number"
+    },
+    "exposure": {
+      "format": "float",
+      "type": "number"
+    },
+    "fog_scattering": {
+      "format": "float",
+      "type": "number"
+    },
+    "max_ev": {
+      "format": "float",
+      "type": "number"
+    },
+    "min_ev": {
+      "format": "float",
+      "type": "number"
+    },
+    "pixel_art_16bit": {
+      "type": "boolean"
+    },
+    "pixel_scale": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "exposure",
+    "auto_exposure_enabled",
+    "min_ev",
+    "max_ev",
+    "pixel_art_16bit",
+    "pixel_scale",
+    "edge_outline_strength",
+    "dof_focus_depth_rev_z",
+    "dof_aperture",
+    "fog_scattering"
+  ],
+  "title": "LookDevPostFxSettings",
+  "type": "object"
+}

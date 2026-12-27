@@ -1,0 +1,231 @@
+{
+  "$defs": {
+    "Diagnostic": {
+      "description": "Structured machine-readable diagnostic returned by commands, cookers, and validators.",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "fix_hint": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "metrics": true,
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "target_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "severity",
+        "target_path",
+        "message",
+        "metrics",
+        "fix_hint"
+      ],
+      "type": "object"
+    },
+    "PbrAuditReport": {
+      "description": "Quantitative physical-range audit for PBR textures.",
+      "properties": {
+        "bright_outlier_ratio": {
+          "format": "float",
+          "type": "number"
+        },
+        "dark_outlier_ratio": {
+          "format": "float",
+          "type": "number"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/$defs/Diagnostic"
+          },
+          "type": "array"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "invalid_normal_ratio": {
+          "format": "float",
+          "type": "number"
+        },
+        "inverted_z_ratio": {
+          "format": "float",
+          "type": "number"
+        },
+        "max_luma": {
+          "format": "float",
+          "type": "number"
+        },
+        "mean_luma": {
+          "format": "float",
+          "type": "number"
+        },
+        "min_luma": {
+          "format": "float",
+          "type": "number"
+        },
+        "usage": {
+          "$ref": "#/$defs/TextureUsage"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "usage",
+        "width",
+        "height",
+        "min_luma",
+        "max_luma",
+        "mean_luma",
+        "dark_outlier_ratio",
+        "bright_outlier_ratio",
+        "invalid_normal_ratio",
+        "inverted_z_ratio",
+        "diagnostics"
+      ],
+      "type": "object"
+    },
+    "Severity": {
+      "enum": [
+        "info",
+        "warning",
+        "error"
+      ],
+      "type": "string"
+    },
+    "TextureCookFormat": {
+      "description": "Target GPU compression format for `engine_pipeline::cook_tex`.",
+      "enum": [
+        "auto",
+        "bc1",
+        "bc3",
+        "bc4",
+        "bc5",
+        "bc7",
+        "rgba8"
+      ],
+      "type": "string"
+    },
+    "TextureUsage": {
+      "description": "Semantic PBR usage controlling physical-range auditing and default compression.",
+      "enum": [
+        "albedo",
+        "normal",
+        "orm",
+        "mask",
+        "ui"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Output summary produced by cooking a texture or ORM pack to Mip-Tail-First DDS (`ADR-010`).",
+  "properties": {
+    "audit": {
+      "$ref": "#/$defs/PbrAuditReport"
+    },
+    "effective_format": {
+      "$ref": "#/$defs/TextureCookFormat"
+    },
+    "height": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "mip_levels": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "mip_tail_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "mip_tail_dds_path": {
+      "type": "string"
+    },
+    "mip_tail_first_level": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "mip_tail_height": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "mip_tail_width": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "out_dds_path": {
+      "type": "string"
+    },
+    "requested_format": {
+      "$ref": "#/$defs/TextureCookFormat"
+    },
+    "source_path": {
+      "type": "string"
+    },
+    "srgb": {
+      "type": "boolean"
+    },
+    "usage": {
+      "$ref": "#/$defs/TextureUsage"
+    },
+    "vram_after_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "vram_before_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "vram_savings_ratio": {
+      "format": "float",
+      "type": "number"
+    },
+    "width": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "source_path",
+    "out_dds_path",
+    "mip_tail_dds_path",
+    "usage",
+    "requested_format",
+    "effective_format",
+    "srgb",
+    "width",
+    "height",
+    "mip_levels",
+    "mip_tail_first_level",
+    "mip_tail_width",
+    "mip_tail_height",
+    "mip_tail_bytes",
+    "vram_before_bytes",
+    "vram_after_bytes",
+    "vram_savings_ratio",
+    "audit"
+  ],
+  "title": "TextureCookReport",
+  "type": "object"
+}

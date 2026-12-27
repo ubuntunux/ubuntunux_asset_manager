@@ -1,0 +1,252 @@
+{
+  "$defs": {
+    "AssetGuid": {
+      "description": "128-bit BLAKE3-truncated asset identifier encoded as 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    },
+    "Handle_EntityTag": {
+      "additionalProperties": false,
+      "properties": {
+        "generation": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "index",
+        "generation"
+      ],
+      "type": "object"
+    },
+    "Transform": {
+      "description": "Serializable TRS transform using LH Y-Up coordinates.\n\n`nalgebra::Quaternion` serializes via `serde-serialize` as `[i, j, k, w]`.",
+      "properties": {
+        "position": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "rotation": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "scale": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "position",
+        "rotation",
+        "scale"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Unified mutation command shared by CLI, editor, tests, console, and AI MCP clients.",
+  "oneOf": [
+    {
+      "properties": {
+        "cmd": {
+          "const": "load_scene",
+          "type": "string"
+        },
+        "scene": {
+          "$ref": "#/$defs/AssetGuid"
+        }
+      },
+      "required": [
+        "cmd",
+        "scene"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "archetype": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AssetGuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cmd": {
+          "const": "spawn_actor",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "transform": {
+          "$ref": "#/$defs/Transform"
+        }
+      },
+      "required": [
+        "cmd",
+        "name",
+        "transform"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "cmd": {
+          "const": "despawn_actor",
+          "type": "string"
+        },
+        "entity": {
+          "$ref": "#/$defs/Handle_EntityTag"
+        }
+      },
+      "required": [
+        "cmd",
+        "entity"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "cmd": {
+          "const": "set_transform",
+          "type": "string"
+        },
+        "entity": {
+          "$ref": "#/$defs/Handle_EntityTag"
+        },
+        "transform": {
+          "$ref": "#/$defs/Transform"
+        }
+      },
+      "required": [
+        "cmd",
+        "entity",
+        "transform"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "cmd": {
+          "const": "patch_component",
+          "type": "string"
+        },
+        "component": {
+          "type": "string"
+        },
+        "entity": {
+          "$ref": "#/$defs/Handle_EntityTag"
+        },
+        "patch": true
+      },
+      "required": [
+        "cmd",
+        "entity",
+        "component",
+        "patch"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "cmd": {
+          "const": "set_tuning_param",
+          "type": "string"
+        },
+        "group": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "value": true
+      },
+      "required": [
+        "cmd",
+        "group",
+        "key",
+        "value"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "cmd": {
+          "const": "hot_reload_asset",
+          "type": "string"
+        },
+        "guid": {
+          "$ref": "#/$defs/AssetGuid"
+        }
+      },
+      "required": [
+        "cmd",
+        "guid"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "cmd": {
+          "const": "step_simulation",
+          "type": "string"
+        },
+        "ticks": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cmd",
+        "ticks"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "cmd": {
+          "const": "reset_simulation",
+          "type": "string"
+        },
+        "seed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cmd"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "EngineCommand"
+}

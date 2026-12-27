@@ -1,0 +1,63 @@
+{
+  "$defs": {
+    "AssetGuid": {
+      "description": "128-bit BLAKE3-truncated asset identifier encoded as 32 lowercase hex characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "First-class 2D tile chunk submitted via `RenderFramePacket` (`ADR-008`).",
+  "properties": {
+    "height": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "origin_xy": {
+      "items": {
+        "format": "float",
+        "type": "number"
+      },
+      "maxItems": 2,
+      "minItems": 2,
+      "type": "array"
+    },
+    "tile_indices": {
+      "items": {
+        "format": "uint16",
+        "maximum": 65535,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "tile_size_px": {
+      "format": "float",
+      "type": "number"
+    },
+    "tileset": {
+      "$ref": "#/$defs/AssetGuid"
+    },
+    "width": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "z_layer": {
+      "format": "int32",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "origin_xy",
+    "tile_size_px",
+    "width",
+    "height",
+    "z_layer",
+    "tileset",
+    "tile_indices"
+  ],
+  "title": "TileChunk2d",
+  "type": "object"
+}
