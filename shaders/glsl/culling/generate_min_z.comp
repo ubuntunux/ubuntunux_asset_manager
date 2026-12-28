@@ -1,0 +1,46 @@
+#version 450
+
+// Reversed-Z Hi-Z min-depth pyramid generator (`Phase 7-B`, `ADR-008`).
+// Conservative `min()` reduction handles odd dimensions cleanly.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth_src;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D u_hiz_dst;
+
+layout(push_constant) uniform MinZParams {
+    uint src_width;
+    uint src_height;
+    uint dst_width;
+    uint dst_height;
+} pc; // 16 bytes <= 128B
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dst_width || gid.y >= pc.dst_height) {
+        return;
+    }
+
+    vec2 inv_src = 1.0 / max(vec2(pc.src_width, pc.src_height), vec2(1.0));
+    ivec2 base = ivec2(gid * 2u);
+    ivec2 max_idx = max(ivec2(int(pc.src_width) - 1, int(pc.src_height) - 1), ivec2(0));
+
+    float d0 = textureLod(u_depth_src, (vec2(min(base + ivec2(0, 0), max_idx)) + 0.5) * inv_src, 0.0).r;
+    float d1 = textureLod(u_depth_src, (vec2(min(base + ivec2(1, 0), max_idx)) + 0.5) * inv_src, 0.0).r;
+    float d2 = textureLod(u_depth_src, (vec2(min(base + ivec2(0, 1), max_idx)) + 0.5) * inv_src, 0.0).r;
+    float d3 = textureLod(u_depth_src, (vec2(min(base + ivec2(1, 1), max_idx)) + 0.5) * inv_src, 0.0).r;
+    float min_z = min(min(d0, d1), min(d2, d3));
+
+    // Handle odd-sized trailing texels conservatively.
+    if ((pc.src_width & 1u) != 0u && gid.x + 1u == pc.dst_width) {
+        float dr = textureLod(u_depth_src, (vec2(min(base + ivec2(2, 0), max_idx)) + 0.5) * inv_src, 0.0).r;
+        float dr2 = textureLod(u_depth_src, (vec2(min(base + ivec2(2, 1), max_idx)) + 0.5) * inv_src, 0.0).r;
+        min_z = min(min_z, min(dr, dr2));
+    }
+    if ((pc.src_height & 1u) != 0u && gid.y + 1u == pc.dst_height) {
+        float db = textureLod(u_depth_src, (vec2(min(base + ivec2(0, 2), max_idx)) + 0.5) * inv_src, 0.0).r;
+        float db2 = textureLod(u_depth_src, (vec2(min(base + ivec2(1, 2), max_idx)) + 0.5) * inv_src, 0.0).r;
+        min_z = min(min_z, min(db, db2));
+    }
+
+    imageStore(u_hiz_dst, ivec2(gid), vec4(min_z, 0.0, 0.0, 0.0));
+}

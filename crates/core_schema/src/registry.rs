@@ -1,3 +1,4 @@
+use crate::anim::{AnimClipData, AnimEventMarker, SkeletonData};
 use crate::asset_layer::AssetLayerManifest;
 use crate::command::{CommandReceipt, EngineCommand};
 use crate::cooking::{
@@ -111,5 +112,12 @@ pub fn dump_all_schemas() -> BTreeMap<String, serde_json::Value> {
         schema_for!(Sprite2dDrawCmd),
     );
     insert(&mut schemas, "TileChunk2d", schema_for!(TileChunk2d));
+    insert(&mut schemas, "SkeletonData", schema_for!(SkeletonData));
+    insert(&mut schemas, "AnimClipData", schema_for!(AnimClipData));
+    insert(
+        &mut schemas,
+        "AnimEventMarker",
+        schema_for!(AnimEventMarker),
+    );
     schemas
 }

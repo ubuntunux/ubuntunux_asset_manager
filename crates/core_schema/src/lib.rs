@@ -1,6 +1,7 @@
 //! Layer 0 protocol and data-boundary schemas shared across simulation,
 //! rendering, CLI, tests, and MCP tooling.
 
+mod anim;
 mod asset_io;
 mod asset_layer;
 mod command;
@@ -13,6 +14,7 @@ mod registry;
 mod telemetry;
 mod tuning;
 
+pub use anim::{AnimChannelDto, AnimClipData, AnimEventMarker, BoneDefDto, SkeletonData};
 pub use asset_io::{AssetIoError, InMemoryAssetIo, VirtualAssetIo, normalize_logical_path};
 pub use asset_layer::{
     ASSET_LAYER_FILE_NAME, ASSET_LAYER_SCHEMA_VERSION, AssetLayerError, AssetLayerKind,

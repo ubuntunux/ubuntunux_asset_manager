@@ -2,6 +2,7 @@ mod compiler;
 mod export;
 mod reflect;
 mod suite;
+mod suite_fx;
 mod toolchain;
 
 pub use compiler::{
@@ -16,7 +17,19 @@ pub use reflect::{
     DescriptorBindingInfo, InterfaceVarInfo, MAX_PUSH_CONSTANT_BYTES, ShaderReflection,
     StructMemberLayout, reflect_and_validate_spirv, validate_graphics_pipeline_bindings,
 };
-pub use suite::{Phase3ShaderSuiteReport, compile_lookdev_postfx, compile_phase3_shader_suite};
+pub use suite::{
+    Phase3ShaderSuiteReport, Phase7bCoreBinaries, Phase7bShaderSuiteReport, Phase7cCoreBinaries,
+    Phase7cShaderSuiteReport, Phase7dCoreBinaries, Phase7dShaderSuiteReport, Phase7eCoreBinaries,
+    Phase7eShaderSuiteReport, Phase7fCoreBinaries, Phase7fShaderSuiteReport, compile_aov_inspector,
+    compile_lookdev_postfx, compile_phase3_shader_suite, compile_phase7b_core_binaries,
+    compile_phase7b_shader_suite, compile_phase7c_core_binaries, compile_phase7c_shader_suite,
+    compile_phase7d_core_binaries, compile_phase7d_shader_suite, compile_phase7e_core_binaries,
+    compile_phase7e_shader_suite, compile_phase7f_core_binaries, compile_phase7f_shader_suite,
+};
+pub use suite_fx::{
+    Phase9bCoreBinaries, Phase9bShaderSuiteReport, compile_phase9b_core_binaries,
+    compile_phase9b_shader_suite,
+};
 pub use toolchain::{PINNED_SLANG_VERSION, ShaderToolchainStatus, probe_shader_toolchain};
 
 use core_schema::Diagnostic;

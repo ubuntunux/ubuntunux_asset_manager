@@ -1,0 +1,137 @@
+#version 450
+
+// Live RenderGraph AOV Inspector Compute Shader (`Phase 7-A`, ADR-002 / ADR-008).
+// Supports inspecting 2D, 2DArray, 3D (Froxel), and Cube (IBL) render targets
+// either fullscreen or in a Picture-in-Picture rectangle at display resolution.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint VIEW_TYPE_2D = 1u;
+const uint VIEW_TYPE_3D = 2u;
+const uint VIEW_TYPE_CUBE = 3u;
+const uint VIEW_TYPE_2D_ARRAY = 5u;
+
+const uint CH_RGBA = 0u;
+const uint CH_ALPHA = 1u;
+const uint CH_RED = 2u;
+const uint CH_GREEN = 3u;
+const uint CH_BLUE = 4u;
+const uint CH_DEPTH_LINEAR = 5u;
+const uint CH_ABS_RGB = 6u;
+
+const float PI = 3.14159265359;
+
+layout(set = 0, binding = 0) uniform sampler2D u_tex2d;
+layout(set = 0, binding = 1) uniform sampler2DArray u_tex2d_array;
+layout(set = 0, binding = 2) uniform sampler3D u_tex3d;
+layout(set = 0, binding = 3) uniform samplerCube u_tex_cube;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D u_dst;
+
+layout(push_constant) uniform AovParams {
+    uint dst_width;
+    uint dst_height;
+    uint view_type;
+    uint mip_level;
+    int slice_or_layer;
+    uint channel_mode;
+    float range_min;
+    float range_max;
+    uint rect_x;
+    uint rect_y;
+    uint rect_w;
+    uint rect_h;
+} pc; // 48 bytes <= 128B
+
+vec4 sample_2d_array_tiled(vec2 uv) {
+    int mip = int(pc.mip_level);
+    vec3 sz = vec3(textureSize(u_tex2d_array, mip));
+    float layers = max(sz.z, 1.0);
+    if (pc.slice_or_layer >= 0) {
+        float layer = clamp(float(pc.slice_or_layer), 0.0, layers - 1.0);
+        return textureLod(u_tex2d_array, vec3(uv, layer), float(mip));
+    }
+    float cols = ceil(sqrt(layers));
+    float rows = ceil(layers / cols);
+    vec2 grid = vec2(uv.x * cols, uv.y * rows);
+    float layer = floor(grid.x) + floor(grid.y) * cols;
+    if (layer >= layers) {
+        return vec4(0.03, 0.03, 0.04, 1.0);
+    }
+    return textureLod(u_tex2d_array, vec3(fract(grid), layer), float(mip));
+}
+
+vec4 sample_3d_tiled(vec2 uv) {
+    int mip = int(pc.mip_level);
+    vec3 sz = vec3(textureSize(u_tex3d, mip));
+    float depth_n = max(sz.z, 1.0);
+    if (pc.slice_or_layer >= 0) {
+        float w = (clamp(float(pc.slice_or_layer), 0.0, depth_n - 1.0) + 0.5) / depth_n;
+        return textureLod(u_tex3d, vec3(uv, w), float(mip));
+    }
+    float cols = ceil(sqrt(depth_n));
+    float rows = ceil(depth_n / cols);
+    vec2 grid = vec2(uv.x * cols, uv.y * rows);
+    float slice = floor(grid.x) + floor(grid.y) * cols;
+    if (slice >= depth_n) {
+        return vec4(0.03, 0.03, 0.04, 1.0);
+    }
+    float w = (slice + 0.5) / depth_n;
+    return textureLod(u_tex3d, vec3(fract(grid), w), float(mip));
+}
+
+vec4 sample_cube_equirect(vec2 uv) {
+    float lon = (uv.x * 2.0 - 1.0) * PI;
+    float lat = (0.5 - uv.y) * PI;
+    float cos_lat = cos(lat);
+    vec3 dir = normalize(vec3(cos_lat * sin(lon), sin(lat), cos_lat * cos(lon)));
+    return textureLod(u_tex_cube, dir, float(pc.mip_level));
+}
+
+vec3 extract_channel(vec4 s) {
+    if (pc.channel_mode == CH_ALPHA) {
+        return vec3(s.a);
+    } else if (pc.channel_mode == CH_RED) {
+        return vec3(s.r);
+    } else if (pc.channel_mode == CH_GREEN) {
+        return vec3(s.g);
+    } else if (pc.channel_mode == CH_BLUE) {
+        return vec3(s.b);
+    } else if (pc.channel_mode == CH_DEPTH_LINEAR) {
+        float d = clamp(s.r, 0.0, 1.0);
+        // Gentle perceptual boost for Reversed-Z inspection.
+        return vec3(pow(d, 0.45));
+    } else if (pc.channel_mode == CH_ABS_RGB) {
+        return abs(s.rgb);
+    }
+    return s.rgb;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.rect_w || gid.y >= pc.rect_h) {
+        return;
+    }
+
+    uint dst_x = pc.rect_x + gid.x;
+    uint dst_y = pc.rect_y + gid.y;
+    if (dst_x >= pc.dst_width || dst_y >= pc.dst_height) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + vec2(0.5)) / max(vec2(pc.rect_w, pc.rect_h), vec2(1.0));
+    vec4 raw = vec4(0.0, 0.0, 0.0, 1.0);
+
+    if (pc.view_type == VIEW_TYPE_2D_ARRAY) {
+        raw = sample_2d_array_tiled(uv);
+    } else if (pc.view_type == VIEW_TYPE_3D) {
+        raw = sample_3d_tiled(uv);
+    } else if (pc.view_type == VIEW_TYPE_CUBE) {
+        raw = sample_cube_equirect(uv);
+    } else {
+        raw = textureLod(u_tex2d, uv, float(pc.mip_level));
+    }
+
+    vec3 rgb = extract_channel(raw);
+    float inv_range = 1.0 / max(pc.range_max - pc.range_min, 1e-5);
+    vec3 out_rgb = clamp((rgb - vec3(pc.range_min)) * inv_range, 0.0, 1.0);
+    imageStore(u_dst, ivec2(dst_x, dst_y), vec4(out_rgb, 1.0));
+}

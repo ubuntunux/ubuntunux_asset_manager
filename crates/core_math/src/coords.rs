@@ -254,6 +254,19 @@ pub fn convert_gltf_bone_trs_rh_to_lh(
     )
 }
 
+/// Converts a glTF right-handed bone / inverse-bind matrix to left-handed via similarity `F * M * F`
+/// where `F = diag(1, 1, -1, 1)` (negates row 2 and column 2; preserves `(2,2)` and `det(M) > 0`).
+pub fn convert_gltf_bone_matrix_rh_to_lh(m: &Matrix4<f32>) -> Matrix4<f32> {
+    let mut out = *m;
+    for i in 0..4 {
+        out[(2, i)] = -out[(2, i)];
+    }
+    for i in 0..4 {
+        out[(i, 2)] = -out[(i, 2)];
+    }
+    out
+}
+
 /// Radical inverse base-2 for Hammersley/Halton low-discrepancy sequences.
 pub fn radical_inverse_base2(bits: u32) -> f32 {
     let mut b = bits.rotate_left(16);

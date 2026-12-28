@@ -103,6 +103,78 @@ void main() {
     }
 
     #[test]
+    fn phase7b_shader_suite_compiles_and_reflects_all_14_modules() {
+        let report = compile_phase7b_shader_suite(&repo_shaders_dir())
+            .expect("all Phase 7-B Slang G-Buffer & Hi-Z GLSL shaders must compile and reflect");
+        assert_eq!(report.shaders_compiled, 14);
+        assert_eq!(report.slang_modules.len(), 12);
+        assert_eq!(report.glsl_modules.len(), 2);
+        assert!(report.max_push_constant_bytes <= MAX_PUSH_CONSTANT_BYTES);
+        assert!(
+            report.diagnostics.is_empty(),
+            "unexpected Phase 7-B shader link diagnostics: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn phase7c_shader_suite_compiles_and_reflects_all_8_modules() {
+        let report = compile_phase7c_shader_suite(&repo_shaders_dir())
+            .expect("all Phase 7-C GLSL lighting compute shaders must compile and reflect");
+        assert_eq!(report.shaders_compiled, 8);
+        assert_eq!(report.glsl_modules.len(), 8);
+        assert!(report.max_push_constant_bytes <= MAX_PUSH_CONSTANT_BYTES);
+        assert!(
+            report.diagnostics.is_empty(),
+            "unexpected Phase 7-C shader diagnostics: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn phase7d_shader_suite_compiles_and_reflects_all_11_modules() {
+        let report = compile_phase7d_shader_suite(&repo_shaders_dir())
+            .expect("all Phase 7-D Atmosphere/Fog/Ocean/Water/FX shaders must compile and reflect");
+        assert_eq!(report.shaders_compiled, 11);
+        assert_eq!(report.slang_modules.len(), 4);
+        assert_eq!(report.glsl_modules.len(), 7);
+        assert!(report.max_push_constant_bytes <= MAX_PUSH_CONSTANT_BYTES);
+        assert!(
+            report.diagnostics.is_empty(),
+            "unexpected Phase 7-D shader diagnostics: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn phase7e_shader_suite_compiles_and_reflects_all_10_modules() {
+        let report = compile_phase7e_shader_suite(&repo_shaders_dir())
+            .expect("all Phase 7-E TAAU+RCAS & Post-FX GLSL shaders must compile and reflect");
+        assert_eq!(report.shaders_compiled, 10);
+        assert_eq!(report.glsl_modules.len(), 10);
+        assert!(report.max_push_constant_bytes <= MAX_PUSH_CONSTANT_BYTES);
+        assert!(
+            report.diagnostics.is_empty(),
+            "unexpected Phase 7-E shader diagnostics: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn phase7f_shader_suite_compiles_and_reflects_all_4_modules() {
+        let report = compile_phase7f_shader_suite(&repo_shaders_dir())
+            .expect("all Phase 7-F native 1.0x overlay Slang shaders must compile and reflect");
+        assert_eq!(report.shaders_compiled, 4);
+        assert_eq!(report.slang_modules.len(), 4);
+        assert!(report.max_push_constant_bytes <= MAX_PUSH_CONSTANT_BYTES);
+        assert!(
+            report.diagnostics.is_empty(),
+            "unexpected Phase 7-F shader diagnostics: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
     fn cook_3d_lod_hlod_and_octahedral_impostor_bake() {
         use super::cook_3d::*;
         // Build a 10x10 height grid mesh (200 triangles, 121 vertices).
@@ -167,5 +239,20 @@ void main() {
         assert_eq!(imp.atlas_height, 64);
         assert!(imp.coverage_ratio > 0.0);
         assert_eq!(imp.atlas_rgba8.len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn phase9b_fx_shader_suite_compiles_and_reflects() {
+        let report = compile_phase9b_shader_suite(&repo_shaders_dir())
+            .expect("Phase 9-B particle_sim.comp and fx_translucent.slang must compile");
+        assert_eq!(report.shaders_compiled, 3);
+        assert_eq!(report.slang_modules.len(), 2);
+        assert_eq!(report.glsl_modules.len(), 1);
+        assert!(report.max_push_constant_bytes <= MAX_PUSH_CONSTANT_BYTES);
+        assert!(
+            report.diagnostics.is_empty(),
+            "unexpected Phase 9-B shader diagnostics: {:?}",
+            report.diagnostics
+        );
     }
 }

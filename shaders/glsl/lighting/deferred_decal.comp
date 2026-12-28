@@ -1,0 +1,109 @@
+#version 450
+
+// In-place Deferred Decal Projection Compute Pass (`Phase 7-C`).
+// Reads Reversed-Z scene depth + G-Buffer normal, reconstructs camera-relative position,
+// and blends projected OBB decals directly into `rgba8` `rt0_albedo` and `rt1_material`.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct DeferredDecalGpu {
+    mat4 inv_world_cam_rel; // 64B: transforms cam-rel world pos -> decal local space [-0.5, 0.5]^3
+    vec4 color_opacity;     // 16B: rgb=albedo tint, a=opacity
+    vec4 pbr_blend;         // 16B: x=roughness, y=metallic, z=blend_mode(0=alpha,1=add,2=mul), w=normal_fade
+}; // 96B total, 16B aligned
+
+layout(push_constant) uniform DecalPushConstants {
+    vec4 screen_size_inv; // xy=size, zw=inv size
+    uint decal_count;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc; // 32B <= 128B
+
+layout(set = 0, binding = 0) uniform CameraInv {
+    mat4 inv_view_proj_cam_rel;
+} u_cam;
+
+layout(set = 0, binding = 1, std430) readonly buffer DecalBuffer {
+    DeferredDecalGpu decals[];
+} b_decals;
+
+layout(set = 0, binding = 2) uniform sampler2D u_depth;
+layout(set = 0, binding = 3) uniform sampler2D u_normal_shading;
+layout(set = 0, binding = 4, rgba8) uniform image2D u_albedo_emissive;
+layout(set = 0, binding = 5, rgba8) uniform image2D u_material_vnorm;
+
+vec3 reconstruct_cam_rel(vec2 uv, float depth_rev_z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 clip = vec4(ndc, depth_rev_z, 1.0);
+    vec4 wp = u_cam.inv_view_proj_cam_rel * clip;
+    return wp.xyz / max(abs(wp.w), 1e-6);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.screen_size_inv.xy);
+    if (px.x >= sz.x || px.y >= sz.y || pc.decal_count == 0u) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) * pc.screen_size_inv.zw;
+    float depth = texelFetch(u_depth, px, 0).r;
+    if (depth <= 1e-5) {
+        return; // Sky pixel
+    }
+
+    vec3 pos_cr = reconstruct_cam_rel(uv, depth);
+    vec3 world_n = normalize(texelFetch(u_normal_shading, px, 0).xyz * 2.0 - 1.0);
+
+    vec4 alb = imageLoad(u_albedo_emissive, px);
+    vec4 mat = imageLoad(u_material_vnorm, px);
+    bool modified = false;
+
+    for (uint i = 0u; i < pc.decal_count; ++i) {
+        DeferredDecalGpu d = b_decals.decals[i];
+        vec3 lp = (d.inv_world_cam_rel * vec4(pos_cr, 1.0)).xyz;
+        if (abs(lp.x) > 0.5 || abs(lp.y) > 0.5 || abs(lp.z) > 0.5) {
+            continue;
+        }
+
+        // Edge & angle fade inside unit cube.
+        vec3 edge_dist = vec3(0.5) - abs(lp);
+        float box_fade = clamp(min(edge_dist.x, min(edge_dist.y, edge_dist.z)) * 8.0, 0.0, 1.0);
+        // Project mainly along decal local Y axis.
+        vec3 proj_up = normalize((transpose(d.inv_world_cam_rel) * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+        float angle_fade = smoothstep(d.pbr_blend.w, d.pbr_blend.w + 0.25, abs(dot(world_n, proj_up)));
+        float alpha = clamp(d.color_opacity.a * box_fade * angle_fade, 0.0, 1.0);
+        if (alpha <= 0.002) {
+            continue;
+        }
+
+        // Subtle procedural ring/scorch pattern for crisp visual verification.
+        vec2 duv = lp.xz * 2.0;
+        float r = length(duv);
+        float ring = smoothstep(0.95, 0.65, r);
+        float scorch = 0.72 + 0.28 * sin(r * 16.0);
+        float w = clamp(alpha * ring, 0.0, 1.0);
+        if (w <= 0.002) {
+            continue;
+        }
+
+        int mode = int(round(d.pbr_blend.z));
+        vec3 dcol = d.color_opacity.rgb * scorch;
+        if (mode == 1) {
+            alb.rgb = clamp(alb.rgb + dcol * w, 0.0, 1.0);
+        } else if (mode == 2) {
+            alb.rgb = mix(alb.rgb, alb.rgb * dcol, w);
+        } else {
+            alb.rgb = mix(alb.rgb, dcol, w);
+        }
+        mat.r = mix(mat.r, clamp(d.pbr_blend.x, 0.04, 1.0), w);
+        mat.g = mix(mat.g, clamp(d.pbr_blend.y, 0.0, 1.0), w);
+        modified = true;
+    }
+
+    if (modified) {
+        imageStore(u_albedo_emissive, px, alb);
+        imageStore(u_material_vnorm, px, mat);
+    }
+}

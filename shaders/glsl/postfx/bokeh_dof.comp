@@ -1,0 +1,64 @@
+#version 450
+
+// Reversed-Z Physical Bokeh Depth of Field (`Phase 7-E`).
+// 12-tap Vogel-disk scatter with center-weighted autofocus or manual focus override.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform BokehDofPc {
+    vec4 size_inv; // xy=size, zw=inv size
+    float focus_depth_rev_z;
+    float coc_scale;
+    float max_radius_px;
+    float enabled;
+} pc; // 32B <= 128B
+
+layout(set = 0, binding = 0) uniform sampler2D u_hdr_in;
+layout(set = 0, binding = 1) uniform sampler2D u_depth_rev_z;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_hdr_out;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.size_inv.xy);
+    if (px.x >= sz.x || px.y >= sz.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) * pc.size_inv.zw;
+    vec3 center = texelFetch(u_hdr_in, px, 0).rgb;
+    if (pc.enabled < 0.5 || pc.coc_scale <= 0.001) {
+        imageStore(u_hdr_out, px, vec4(center, 1.0));
+        return;
+    }
+
+    float focus_d = pc.focus_depth_rev_z;
+    if (focus_d <= 0.0) {
+        focus_d = texture(u_depth_rev_z, vec2(0.5, 0.5)).r;
+    }
+    float d0 = texture(u_depth_rev_z, uv).r;
+    float coc = clamp(abs(d0 - focus_d) * pc.coc_scale, 0.0, 1.0);
+    float rad_px = coc * max(pc.max_radius_px, 1.0);
+    if (rad_px < 0.5) {
+        imageStore(u_hdr_out, px, vec4(center, 1.0));
+        return;
+    }
+
+    const int TAPS = 12;
+    const float GOLDEN = 2.39996323;
+    vec3 acc = center;
+    float w_sum = 1.0;
+
+    for (int i = 0; i < TAPS; ++i) {
+        float r = sqrt((float(i) + 0.5) / float(TAPS)) * rad_px;
+        float theta = float(i) * GOLDEN;
+        vec2 off = vec2(cos(theta), sin(theta)) * r * pc.size_inv.zw;
+        vec2 suv = clamp(uv + off, vec2(0.001), vec2(0.999));
+        float sd = texture(u_depth_rev_z, suv).r;
+        // Softly protect sharp foreground silhouettes from background bleeding.
+        float w = (sd > d0 + 0.03) ? 0.25 : 1.0;
+        acc += texture(u_hdr_in, suv).rgb * w;
+        w_sum += w;
+    }
+
+    imageStore(u_hdr_out, px, vec4(acc / w_sum, 1.0));
+}

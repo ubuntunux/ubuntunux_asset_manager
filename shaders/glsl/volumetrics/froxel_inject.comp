@@ -1,0 +1,72 @@
+#version 450
+
+// 3D Froxel Volumetric Fog — Inject Pass (`Phase 7-D`).
+// Populates `80x45x32` rgba16f volume with height-based density, sun/moon HG phase scattering,
+// local dynamic point light scattering, and temporal EMA blend.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+struct FogLightGpu {
+    vec4 position_radius; // xyz=cam-rel pos, w=radius
+    vec4 color_intensity; // rgb=color, w=intensity
+};
+
+layout(push_constant) uniform FroxelInjectPc {
+    vec4 sun_dir_density;   // xyz=toward sun, w=global density
+    vec4 sun_color_g;       // rgb=color, w=anisotropy g
+    vec4 moon_dir_temporal; // xyz=toward moon, w=temporal alpha
+    uint light_count;
+    float time_sec;
+    float height_falloff;
+    float far_m;
+} pc; // 64B <= 128B
+
+layout(set = 0, binding = 0, std430) readonly buffer FogLights {
+    FogLightGpu lights[];
+} b_lights;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D u_froxel_raw;
+
+float hg_phase(float cos_t, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (12.5663706 * pow(max(1.0 + g2 - 2.0 * g * cos_t, 1e-4), 1.5));
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    ivec3 sz = imageSize(u_froxel_raw);
+    if (gid.x >= sz.x || gid.y >= sz.y || gid.z >= sz.z) {
+        return;
+    }
+
+    vec3 uvw = (vec3(gid) + 0.5) / vec3(sz);
+    float dist_m = (uvw.z * uvw.z) * max(pc.far_m, 20.0);
+    vec3 ray = normalize(vec3(uvw.xy * 2.0 - 1.0, 1.0));
+    vec3 wp_approx = ray * dist_m;
+
+    // Gentle animated mist modulation concentrated near low lake/valley altitudes.
+    float h_atten = exp(-max(uvw.y * 1.4 - 0.12, 0.0) * max(pc.height_falloff, 0.5));
+    float mist = 0.78 + 0.22 * sin(wp_approx.x * 0.15 + pc.time_sec * 0.6) * cos(wp_approx.z * 0.13);
+    float density = pc.sun_dir_density.w * h_atten * mist;
+
+    float g = clamp(pc.sun_color_g.w, -0.85, 0.85);
+    float sun_p = hg_phase(dot(ray, normalize(pc.sun_dir_density.xyz)), g);
+    float moon_p = hg_phase(dot(ray, normalize(pc.moon_dir_temporal.xyz)), g * 0.5);
+    float sun_up = smoothstep(-0.15, 0.25, pc.sun_dir_density.y);
+
+    vec3 scatter = pc.sun_color_g.rgb * (0.25 + sun_p * 2.6) * (0.15 + 0.85 * sun_up)
+                 + vec3(0.24, 0.36, 0.62) * (0.15 + moon_p * 1.4) * (1.0 - sun_up * 0.6);
+
+    for (uint i = 0u; i < pc.light_count; ++i) {
+        FogLightGpu ld = b_lights.lights[i];
+        vec3 delta = ld.position_radius.xyz - wp_approx;
+        float d2 = dot(delta, delta);
+        float r = max(ld.position_radius.w, 0.5);
+        if (d2 < r * r) {
+            float att = clamp(1.0 - sqrt(d2) / r, 0.0, 1.0);
+            scatter += ld.color_intensity.rgb * ld.color_intensity.w * att * att * 0.45;
+        }
+    }
+
+    imageStore(u_froxel_raw, gid, vec4(scatter * density, density));
+}

@@ -1,0 +1,40 @@
+#version 450
+
+// HDR-Safe AMD FidelityFX RCAS Contrast-Adaptive Sharpening (`Phase 7-E`).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform RcasPc {
+    vec2 size;
+    float sharpness; // [0..1]
+    float enabled;
+} pc; // 16B <= 128B
+
+layout(set = 0, binding = 0) uniform sampler2D u_hdr_in;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_hdr_out;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.size);
+    if (px.x >= sz.x || px.y >= sz.y) {
+        return;
+    }
+
+    vec3 e = texelFetch(u_hdr_in, px, 0).rgb;
+    if (pc.enabled < 0.5 || pc.sharpness <= 0.001) {
+        imageStore(u_hdr_out, px, vec4(e, 1.0));
+        return;
+    }
+
+    vec3 b = texelFetch(u_hdr_in, clamp(px + ivec2(0, -1), ivec2(0), sz - 1), 0).rgb;
+    vec3 d = texelFetch(u_hdr_in, clamp(px + ivec2(-1, 0), ivec2(0), sz - 1), 0).rgb;
+    vec3 f = texelFetch(u_hdr_in, clamp(px + ivec2(1, 0), ivec2(0), sz - 1), 0).rgb;
+    vec3 h = texelFetch(u_hdr_in, clamp(px + ivec2(0, 1), ivec2(0), sz - 1), 0).rgb;
+
+    // HDR-safe local dynamic range bounds to prevent bright-ringing overshoot.
+    vec3 mn = min(min(b, d), min(f, min(h, e)));
+    vec3 mx = max(max(b, d), max(f, max(h, e)));
+    vec3 lap = e - 0.25 * (b + d + f + h);
+    vec3 out_col = clamp(e + lap * (clamp(pc.sharpness, 0.0, 1.0) * 1.45), mn, mx * 1.05);
+    imageStore(u_hdr_out, px, vec4(max(out_col, vec3(0.0)), 1.0));
+}

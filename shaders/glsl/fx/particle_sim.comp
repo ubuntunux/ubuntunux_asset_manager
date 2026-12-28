@@ -1,0 +1,111 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuParticle {
+    vec4 pos_life;    // xyz = camera-relative world pos, w = max_life_sec
+    vec4 vel_age;     // xyz = velocity m/s, w = age_sec
+    vec4 color_start; // rgba
+    vec4 color_end;   // rgba
+    vec4 size_flags;  // x = size_start, y = size_end, z = gravity_scale, w = active (>0.5)
+};
+
+struct FxVertex {
+    vec4 pos_pad; // xyz = camera-relative world pos, w = 1.0
+    vec4 uv_mode; // xy = uv, z = mode (0=particle, 1=ribbon), w = life_t
+    vec4 color;   // rgba
+};
+
+layout(set = 0, binding = 0, std430) buffer ParticleBuf {
+    GpuParticle particles[];
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer VertexBuf {
+    FxVertex out_verts[];
+};
+
+layout(push_constant) uniform ParticleSimPC {
+    vec4 cam_right;  // xyz = camera right basis
+    vec4 cam_up;     // xyz = camera up basis
+    vec4 sim_params; // x = dt, y = gravity_y, z = drag, w = time_sec
+    uvec4 counts;    // x = particle_count
+} pc;
+
+void write_degenerate(uint base) {
+    FxVertex zero_v;
+    zero_v.pos_pad = vec4(0.0, 0.0, 0.0, 1.0);
+    zero_v.uv_mode = vec4(0.0, 0.0, 0.0, 1.0);
+    zero_v.color = vec4(0.0);
+    for (uint i = 0u; i < 6u; ++i) {
+        out_verts[base + i] = zero_v;
+    }
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.counts.x) {
+        return;
+    }
+
+    uint base = idx * 6u;
+    GpuParticle p = particles[idx];
+    if (p.size_flags.w < 0.5) {
+        write_degenerate(base);
+        return;
+    }
+
+    float dt = pc.sim_params.x;
+    float gravity_y = pc.sim_params.y * p.size_flags.z;
+    float drag = max(0.0, 1.0 - pc.sim_params.z * dt);
+    float time_sec = pc.sim_params.w;
+
+    p.vel_age.w += dt;
+    float life = max(p.pos_life.w, 1e-4);
+    if (p.vel_age.w >= life) {
+        p.size_flags.w = 0.0;
+        particles[idx] = p;
+        write_degenerate(base);
+        return;
+    }
+
+    // Deterministic mild curl/harmonic turbulence + gravity + linear drag.
+    float phase = float(idx) * 0.371 + time_sec * 3.1;
+    vec3 turb = vec3(
+        sin(phase + p.pos_life.y * 1.7),
+        cos(phase * 0.8 + p.pos_life.x * 1.3) * 0.4,
+        sin(phase * 1.2 + p.pos_life.z * 1.5)
+    ) * 0.65;
+
+    p.vel_age.y += gravity_y * dt;
+    p.vel_age.xyz = (p.vel_age.xyz + turb * dt) * drag;
+    p.pos_life.xyz += p.vel_age.xyz * dt;
+    particles[idx] = p;
+
+    float t = clamp(p.vel_age.w / life, 0.0, 1.0);
+    float half_sz = 0.5 * mix(p.size_flags.x, p.size_flags.y, t);
+    vec4 col = mix(p.color_start, p.color_end, t);
+    float fade_in = smoothstep(0.0, 0.12, t);
+    float fade_out = 1.0 - smoothstep(0.55, 1.0, t);
+    col.a *= fade_in * fade_out;
+
+    vec3 right = normalize(pc.cam_right.xyz) * half_sz;
+    vec3 up = normalize(pc.cam_up.xyz) * half_sz;
+    vec3 c = p.pos_life.xyz;
+
+    vec3 p0 = c - right - up;
+    vec3 p1 = c + right - up;
+    vec3 p2 = c + right + up;
+    vec3 p3 = c - right + up;
+
+    FxVertex v0; v0.pos_pad = vec4(p0, 1.0); v0.uv_mode = vec4(0.0, 0.0, 0.0, t); v0.color = col;
+    FxVertex v1; v1.pos_pad = vec4(p1, 1.0); v1.uv_mode = vec4(1.0, 0.0, 0.0, t); v1.color = col;
+    FxVertex v2; v2.pos_pad = vec4(p2, 1.0); v2.uv_mode = vec4(1.0, 1.0, 0.0, t); v2.color = col;
+    FxVertex v3; v3.pos_pad = vec4(p3, 1.0); v3.uv_mode = vec4(0.0, 1.0, 0.0, t); v3.color = col;
+
+    out_verts[base + 0u] = v0;
+    out_verts[base + 1u] = v1;
+    out_verts[base + 2u] = v2;
+    out_verts[base + 3u] = v0;
+    out_verts[base + 4u] = v2;
+    out_verts[base + 5u] = v3;
+}

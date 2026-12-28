@@ -1,0 +1,59 @@
+#version 450
+
+// Bruneton Precomputed Atmosphere — 3D Single + Multiple Scattering LUT (`Phase 7-D`).
+// Bakes `32x32x32` rgba16f scattering volume indexed by (view_zenith, sun_zenith, altitude).
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(push_constant) uniform AtmoScatPc {
+    vec4 rayleigh_scale_h; // xyz=beta_R, w=H_R
+    vec4 mie_scale_h;      // xyz=beta_M, w=H_M
+    vec4 ozone_planet;     // x=ozone_scale, y=R_bot, z=R_top, w=mie_g
+} pc; // 48B <= 128B
+
+layout(set = 0, binding = 0) uniform sampler2D u_transmittance_lut;
+layout(set = 0, binding = 1) uniform sampler2D u_irradiance_lut;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image3D u_scattering_lut;
+
+const float PI = 3.14159265359;
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    ivec3 sz = imageSize(u_scattering_lut);
+    if (gid.x >= sz.x || gid.y >= sz.y || gid.z >= sz.z) {
+        return;
+    }
+
+    vec3 uvw = (vec3(gid) + 0.5) / vec3(sz);
+    float mu_v = uvw.x * 2.0 - 1.0;
+    float mu_s = uvw.y * 2.0 - 1.0;
+    float alt_n = uvw.z;
+
+    float h_r = max(pc.rayleigh_scale_h.w, 1.0);
+    float h_m = max(pc.mie_scale_h.w, 0.2);
+    float alt_km = alt_n * max(pc.ozone_planet.z - pc.ozone_planet.y, 60.0);
+
+    float dens_r = exp(-alt_km / h_r);
+    float dens_m = exp(-alt_km / h_m);
+
+    vec3 t_view = texture(u_transmittance_lut, vec2(uvw.x, alt_n)).rgb;
+    vec3 t_sun = texture(u_transmittance_lut, vec2(uvw.y, alt_n)).rgb;
+    vec3 multi_irr = texture(u_irradiance_lut, vec2(uvw.y, alt_n)).rgb;
+
+    float cos_theta = clamp(mu_v * mu_s + sqrt(max(0.0, (1.0 - mu_v * mu_v) * (1.0 - mu_s * mu_s))), -1.0, 1.0);
+    float ray_phase = (3.0 / (16.0 * PI)) * (1.0 + cos_theta * cos_theta);
+    float g = clamp(pc.ozone_planet.w, -0.85, 0.85);
+    float mie_phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cos_theta, 1e-4), 1.5));
+
+    float path_len = 24.0 / max(abs(mu_v) + 0.22, 0.22);
+    vec3 single_r = pc.rayleigh_scale_h.xyz * dens_r * ray_phase * path_len * t_view * t_sun;
+    float single_m = dot(pc.mie_scale_h.xyz, vec3(0.333)) * dens_m * mie_phase * path_len * dot(t_view * t_sun, vec3(0.333));
+
+    // Blend in isotropic multiple-scattering glow so horizon stays rich at twilight.
+    vec3 multi_sc = multi_irr * (0.14 * dens_r + 0.08 * dens_m);
+    float sun_gate = smoothstep(-0.22, 0.18, mu_s);
+    vec3 rgb = (single_r + multi_sc) * (0.12 + 0.88 * sun_gate);
+    float a = single_m * sun_gate;
+
+    imageStore(u_scattering_lut, gid, vec4(clamp(rgb, 0.0, 10.0), clamp(a, 0.0, 10.0)));
+}

@@ -1,0 +1,68 @@
+#version 450
+
+// Karis Bright-Pass + CoD Dual-Filter Tent Bloom (`Phase 7-E`).
+// mode: 0 = Karis prefilter bright pass, 1 = 13-tap-inspired tent downsample, 2 = tent upsample.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform BloomPc {
+    vec2 dst_size;
+    vec2 dst_inv_size;
+    float threshold;
+    float intensity;
+    uint mode;
+    uint pad;
+} pc; // 32B <= 128B
+
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, rgba16f) uniform image2D u_dst;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 karis_avg(vec3 c) {
+    return c / (1.0 + luma(c));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.dst_size);
+    if (px.x >= sz.x || px.y >= sz.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) * pc.dst_inv_size;
+    vec2 hs = pc.dst_inv_size * 0.5;
+
+    if (pc.mode == 0u) {
+        vec3 a = texture(u_src, uv + vec2(-hs.x, -hs.y)).rgb;
+        vec3 b = texture(u_src, uv + vec2( hs.x, -hs.y)).rgb;
+        vec3 c = texture(u_src, uv + vec2(-hs.x,  hs.y)).rgb;
+        vec3 d = texture(u_src, uv + vec2( hs.x,  hs.y)).rgb;
+        vec3 avg = (karis_avg(a) + karis_avg(b) + karis_avg(c) + karis_avg(d)) * 0.25;
+        float m = max(avg.r, max(avg.g, avg.b));
+        float soft = max(m - pc.threshold, 0.0) / max(m, 1e-4);
+        imageStore(u_dst, px, vec4(avg * soft * pc.intensity, 1.0));
+    } else if (pc.mode == 1u) {
+        vec3 c0 = texture(u_src, uv).rgb * 4.0;
+        vec3 c1 = texture(u_src, uv + vec2(-hs.x, -hs.y)).rgb;
+        vec3 c2 = texture(u_src, uv + vec2( hs.x, -hs.y)).rgb;
+        vec3 c3 = texture(u_src, uv + vec2(-hs.x,  hs.y)).rgb;
+        vec3 c4 = texture(u_src, uv + vec2( hs.x,  hs.y)).rgb;
+        imageStore(u_dst, px, vec4((c0 + c1 + c2 + c3 + c4) / 8.0, 1.0));
+    } else {
+        vec2 o = pc.dst_inv_size;
+        vec3 tent = texture(u_src, uv).rgb * 4.0
+            + (texture(u_src, uv + vec2( o.x, 0.0)).rgb
+             + texture(u_src, uv + vec2(-o.x, 0.0)).rgb
+             + texture(u_src, uv + vec2(0.0,  o.y)).rgb
+             + texture(u_src, uv + vec2(0.0, -o.y)).rgb) * 2.0
+            + (texture(u_src, uv + vec2( o.x,  o.y)).rgb
+             + texture(u_src, uv + vec2(-o.x,  o.y)).rgb
+             + texture(u_src, uv + vec2( o.x, -o.y)).rgb
+             + texture(u_src, uv + vec2(-o.x, -o.y)).rgb);
+        vec3 prev = imageLoad(u_dst, px).rgb;
+        imageStore(u_dst, px, vec4(prev + (tent / 16.0) * pc.intensity, 1.0));
+    }
+}

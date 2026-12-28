@@ -1,0 +1,55 @@
+#version 450
+
+// 12-Tap Velocity-Driven Directional Motion Blur (`Phase 7-E`).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform MotionBlurPc {
+    vec4 size_inv; // xy=size, zw=inv size
+    float strength;
+    float max_radius_uv;
+    float enabled;
+    float pad;
+} pc; // 32B <= 128B
+
+layout(set = 0, binding = 0) uniform sampler2D u_hdr_in;
+layout(set = 0, binding = 1) uniform sampler2D u_velocity;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_hdr_out;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.size_inv.xy);
+    if (px.x >= sz.x || px.y >= sz.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) * pc.size_inv.zw;
+    vec3 center = texelFetch(u_hdr_in, px, 0).rgb;
+    if (pc.enabled < 0.5 || pc.strength <= 0.001) {
+        imageStore(u_hdr_out, px, vec4(center, 1.0));
+        return;
+    }
+
+    vec2 vel = texture(u_velocity, uv).rg * pc.strength;
+    float len = length(vel);
+    if (len < 1e-4) {
+        imageStore(u_hdr_out, px, vec4(center, 1.0));
+        return;
+    }
+    float max_r = max(pc.max_radius_uv, 0.005);
+    if (len > max_r) {
+        vel = vel * (max_r / len);
+    }
+
+    const int SAMPLES = 12;
+    vec3 acc = center;
+    float w_sum = 1.0;
+    for (int i = 1; i < SAMPLES; ++i) {
+        float t = (float(i) / float(SAMPLES - 1)) - 0.5;
+        vec2 suv = clamp(uv + vel * t, vec2(0.001), vec2(0.999));
+        float w = 1.0 - abs(t) * 0.6;
+        acc += texture(u_hdr_in, suv).rgb * w;
+        w_sum += w;
+    }
+    imageStore(u_hdr_out, px, vec4(acc / w_sum, 1.0));
+}

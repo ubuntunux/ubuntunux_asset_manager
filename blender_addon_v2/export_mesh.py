@@ -98,33 +98,51 @@ def _filter_gltf_kwargs(desired: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in desired.items() if k in rna_keys}
 
 
-def export_mesh_gltf(obj: Any, out_gltf_path: str) -> Dict[str, Any]:
-    """Exports the selected object as `GLTF_SEPARATE` (`.gltf` + sibling `.bin`)."""
+def export_mesh_gltf(
+    obj: Any,
+    out_gltf_path: str,
+    *,
+    armature_obj: Any = None,
+    include_animations: bool = False,
+    export_tangents: bool = True,
+) -> Dict[str, Any]:
+    """Exports the selected object (and optional armature) as `GLTF_SEPARATE` (`.gltf` + `.bin`)."""
     bpy = _safe_import_bpy()
     out_path = Path(out_gltf_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     stem_path = str(out_path.with_suffix(""))
 
     bpy.ops.object.select_all(action="DESELECT")
+    if armature_obj is not None:
+        armature_obj.select_set(True)
     obj.select_set(True)
-    bpy.context.view_layer.objects.active = obj
+    bpy.context.view_layer.objects.active = armature_obj if armature_obj is not None else obj
 
-    kwargs = _filter_gltf_kwargs(
-        {
-            "filepath": stem_path,
-            "export_format": "GLTF_SEPARATE",
-            "use_selection": True,
-            "export_yup": True,
-            "export_apply": True,
-            "export_texcoords": True,
-            "export_normals": True,
-            "export_tangents": False,
-            "export_materials": "EXPORT",
-            "export_skins": True,
-            "export_animations": False,
-        }
-    )
-    bpy.ops.export_scene.gltf(**kwargs)
+    has_uvs = obj.type == "MESH" and len(getattr(obj.data, "uv_layers", ())) > 0
+    want_tangents = bool(export_tangents and has_uvs)
+    desired: Dict[str, Any] = {
+        "filepath": stem_path,
+        "export_format": "GLTF_SEPARATE",
+        "use_selection": True,
+        "export_yup": True,
+        "export_apply": armature_obj is None,
+        "export_texcoords": True,
+        "export_normals": True,
+        "export_tangents": want_tangents,
+        "export_materials": "EXPORT",
+        "export_skins": True,
+        "export_animations": bool(include_animations),
+    }
+    if include_animations:
+        desired.update(
+            {
+                "export_animation_mode": "ACTIVE_ACTIONS",
+                "export_bake_animation": True,
+                "export_optimize_animation_size": False,
+                "export_anim_single_armature": True,
+            }
+        )
+    bpy.ops.export_scene.gltf(**_filter_gltf_kwargs(desired))
 
     gltf_file = out_path.with_suffix(".gltf")
     bin_file = out_path.with_suffix(".bin")
@@ -136,5 +154,6 @@ def export_mesh_gltf(obj: Any, out_gltf_path: str) -> Dict[str, Any]:
         "bin_exists": bin_file.is_file(),
         "gltf_bytes": gltf_file.stat().st_size if gltf_file.is_file() else 0,
         "bin_bytes": bin_file.stat().st_size if bin_file.is_file() else 0,
+        "export_tangents": want_tangents,
         "health": health,
     }

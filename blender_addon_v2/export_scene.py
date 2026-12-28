@@ -107,3 +107,42 @@ def export_game_scene(
         "scene_bytes": sp.stat().st_size,
         "hfield": hfield_info,
     }
+
+
+def extract_scene_from_blender(objects: List[Any]) -> Dict[str, Any]:
+    """Extracts LH Y-Up actors, lights (`SUN`/`POINT`/`SPOT`), and `SPAWN_*` markers from objects."""
+    actors: List[Dict[str, Any]] = []
+    lights: List[Dict[str, Any]] = []
+    spawns: List[Dict[str, Any]] = []
+    for obj in objects:
+        otype = str(getattr(obj, "type", ""))
+        name = str(getattr(obj, "name", "unnamed"))
+        pos = _blender_to_engine_xyz(getattr(obj, "location", (0.0, 0.0, 0.0)))
+        if otype == "LIGHT":
+            ldata = getattr(obj, "data", None)
+            ltype = str(getattr(ldata, "type", "SUN")).lower()
+            kind = "directional" if ltype == "sun" else ltype
+            color = list(getattr(ldata, "color", (1.0, 1.0, 1.0)))
+            lights.append(
+                {
+                    "name": name,
+                    "kind": kind,
+                    "color_rgb": [round(float(c), 4) for c in color[:3]],
+                    "intensity": round(float(getattr(ldata, "energy", 1.0)), 4),
+                    "position": [round(v, 4) for v in pos],
+                }
+            )
+        elif otype == "EMPTY" and name.upper().startswith("SPAWN_"):
+            spawns.append({"name": name, "position": [round(v, 4) for v in pos]})
+        elif otype == "MESH" and not name.startswith(("UCX_", "UBX_", "USP_", "UCP_", "Terrain")):
+            actors.append(
+                {
+                    "id": name,
+                    "mesh_path": str(obj.get("mesh_path", f"assets/meshes/{name}.gltf")),
+                    "material_path": str(
+                        obj.get("material_path", f"assets/material_instances/{name}.matinst")
+                    ),
+                    "transform": [round(v, 4) for v in pos],
+                }
+            )
+    return {"actors": actors, "lights": lights, "spawns": spawns}

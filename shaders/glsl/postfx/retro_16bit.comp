@@ -1,0 +1,58 @@
+#version 450
+
+// Jitter-Compensated 16-Bit Retro Pixel-Art Mode (`Phase 7-E`).
+// Block downsampling + 4x4 Bayer ordered dithering + RGB565 quantization.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform RetroPc {
+    vec2 size;
+    float pixel_scale; // e.g., 3.0 or 4.0
+    float dither_strength;
+    float enabled;
+    float pad0;
+    float pad1;
+    float pad2;
+} pc; // 32B <= 128B
+
+layout(set = 0, binding = 0) uniform sampler2D u_ldr_in;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D u_ldr_out;
+
+float bayer4x4(ivec2 p) {
+    const float m[16] = float[16](
+        0.0,  8.0,  2.0, 10.0,
+        12.0, 4.0, 14.0,  6.0,
+        3.0, 11.0,  1.0,  9.0,
+        15.0, 7.0, 13.0,  5.0
+    );
+    return (m[(p.y & 3) * 4 + (p.x & 3)] / 16.0) - 0.5;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.size);
+    if (px.x >= sz.x || px.y >= sz.y) {
+        return;
+    }
+
+    if (pc.enabled < 0.5) {
+        imageStore(u_ldr_out, px, texelFetch(u_ldr_in, px, 0));
+        return;
+    }
+
+    int bs = max(int(round(pc.pixel_scale)), 2);
+    ivec2 cell = (px / bs) * bs + (bs / 2);
+    cell = clamp(cell, ivec2(0), sz - 1);
+    vec3 col = texelFetch(u_ldr_in, cell, 0).rgb;
+
+    float d = bayer4x4(px / bs) * pc.dither_strength * (1.0 / 32.0);
+    col = clamp(col + vec3(d), 0.0, 1.0);
+
+    // RGB565 quantization.
+    vec3 q = vec3(
+        round(col.r * 31.0) / 31.0,
+        round(col.g * 63.0) / 63.0,
+        round(col.b * 31.0) / 31.0
+    );
+    imageStore(u_ldr_out, px, vec4(q, 1.0));
+}

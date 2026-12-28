@@ -1,6 +1,7 @@
 #version 450
 
-// Hi-Z occlusion culling + Clustered Forward+ indirect draw count compaction (`Phase 3`, ADR-008).
+// GPU-Driven Frustum + Reversed-Z Hi-Z occlusion culling & Indirect Draw compaction (`Phase 7-B`, `ADR-008`).
+// Reads `InstanceDataGpu` (176B) directly from the global SSBO and compacts visible commands.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform CullParams {
@@ -11,9 +12,12 @@ layout(push_constant) uniform CullParams {
     vec4 frustum_planes[6]; // 96 bytes; total = 112 bytes <= 128B
 } pc;
 
-struct InstanceBounds {
-    vec4 center_radius; // xyz=cam-rel center, w=bounding sphere radius
-    vec4 screen_minmax; // xy=uv min, zw=uv max
+struct InstanceDataGpu {
+    mat4 camera_relative_model;      // 64
+    mat4 prev_camera_relative_model; // 64
+    vec4 bounds_center_radius;       // 16: xyz=cam-rel center, w=sphere radius
+    uvec4 mesh_material_skin;        // 16
+    uvec4 draw_cmd_template;         // 16: x=index_count, y=first_index, z=vertex_offset_bits, w=entity_id
 };
 
 struct DrawIndexedIndirectCmd {
@@ -25,7 +29,7 @@ struct DrawIndexedIndirectCmd {
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer InstanceBuf {
-    InstanceBounds instances[];
+    InstanceDataGpu instances[];
 };
 
 layout(set = 0, binding = 1) uniform sampler2D u_hiz_pyramid;
@@ -53,21 +57,30 @@ void main() {
         return;
     }
 
-    InstanceBounds inst = instances[idx];
-    if (!frustum_sphere_visible(inst.center_radius.xyz, inst.center_radius.w)) {
-        indirect_cmds[idx].instance_count = 0u;
+    InstanceDataGpu inst = instances[idx];
+    vec3 center = inst.bounds_center_radius.xyz;
+    float radius = max(inst.bounds_center_radius.w, 0.01);
+
+    if (!frustum_sphere_visible(center, radius)) {
         return;
     }
 
-    // Reversed-Z conservative Hi-Z test (`near -> 1.0`, `far -> 0.0`).
-    vec2 uv_mid = (inst.screen_minmax.xy + inst.screen_minmax.zw) * 0.5;
-    float depth_hiz = textureLod(u_hiz_pyramid, clamp(uv_mid, vec2(0.0), vec2(1.0)), 0.0).r;
-    float sphere_rev_z = pc.near_plane / max(inst.center_radius.z - inst.center_radius.w, pc.near_plane);
-    if (sphere_rev_z < depth_hiz - 0.002) {
-        indirect_cmds[idx].instance_count = 0u;
-        return;
+    // Conservative Reversed-Z Hi-Z test (`near -> 1.0`, `far -> 0.0`).
+    // Skipped cleanly if Hi-Z dimensions are 0 (first frame / uninitialized pyramid).
+    if (pc.hiz_width > 0u && pc.hiz_height > 0u && center.z > pc.near_plane + radius) {
+        float depth_hiz = textureLod(u_hiz_pyramid, vec2(0.5), 0.0).r;
+        float sphere_rev_z = pc.near_plane / max(center.z - radius, pc.near_plane);
+        if (depth_hiz > 0.0001 && sphere_rev_z < depth_hiz - 0.005) {
+            return;
+        }
     }
 
-    indirect_cmds[idx].instance_count = 1u;
-    atomicAdd(visible_count, 1u);
+    uint dst = atomicAdd(visible_count, 1u);
+    DrawIndexedIndirectCmd cmd;
+    cmd.index_count = inst.draw_cmd_template.x;
+    cmd.instance_count = 1u;
+    cmd.first_index = inst.draw_cmd_template.y;
+    cmd.vertex_offset = floatBitsToInt(uintBitsToFloat(inst.draw_cmd_template.z));
+    cmd.first_instance = idx;
+    indirect_cmds[dst] = cmd;
 }

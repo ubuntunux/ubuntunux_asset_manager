@@ -9,13 +9,13 @@ mod transform;
 pub use bounds::{Aabb, Obb};
 pub use coords::{
     HALF_PI, TWO_PI, WORLD_FRONT, WORLD_RIGHT, WORLD_UP, check_arrival_with_radius,
-    convert_gltf_bone_trs_rh_to_lh, convert_gltf_static_matrix_rh_to_lh,
-    decompose_pitch_yaw_roll_yzx, degree_to_radian, euler_yzx_to_quaternion,
-    extract_orthonormal_axes, get_max, get_min, get_norm_xz, halton_2_3, halton_2d, hammersley_2d,
-    lerp, lerp_radian, look_at_lh, make_normalize_xz, make_rotation_matrix_yzx, make_vector_xz,
-    normalized_diff_radian, orthographic_lh_reverse_z_vk, perspective_lh_reverse_z_vk,
-    quaternion_to_euler_yzx, radian_to_degree, radical_inverse, radical_inverse_base2,
-    safe_normalize,
+    convert_gltf_bone_matrix_rh_to_lh, convert_gltf_bone_trs_rh_to_lh,
+    convert_gltf_static_matrix_rh_to_lh, decompose_pitch_yaw_roll_yzx, degree_to_radian,
+    euler_yzx_to_quaternion, extract_orthonormal_axes, get_max, get_min, get_norm_xz, halton_2_3,
+    halton_2d, hammersley_2d, lerp, lerp_radian, look_at_lh, make_normalize_xz,
+    make_rotation_matrix_yzx, make_vector_xz, normalized_diff_radian, orthographic_lh_reverse_z_vk,
+    perspective_lh_reverse_z_vk, quaternion_to_euler_yzx, radian_to_degree, radical_inverse,
+    radical_inverse_base2, safe_normalize,
 };
 pub use rng::SeededRng;
 pub use transform::Transform;
@@ -117,6 +117,18 @@ mod tests {
         for i in 0..4 {
             for j in 0..4 {
                 assert!(approx_eq(lh_mat[(i, j)], expected[(i, j)], 1e-5));
+            }
+        }
+        let m_ibm_rh = m_rh.try_inverse().expect("invertible");
+        let bind_lh = convert_gltf_bone_matrix_rh_to_lh(&m_rh);
+        let ibm_lh = convert_gltf_bone_matrix_rh_to_lh(&m_ibm_rh);
+        assert!(bind_lh.determinant() > 0.0);
+        assert!(ibm_lh.determinant() > 0.0);
+        let prod = bind_lh * ibm_lh;
+        for i in 0..4 {
+            for j in 0..4 {
+                let target = if i == j { 1.0 } else { 0.0 };
+                assert!(approx_eq(prod[(i, j)], target, 1e-5));
             }
         }
     }

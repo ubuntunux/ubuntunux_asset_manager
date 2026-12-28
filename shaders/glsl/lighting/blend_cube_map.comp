@@ -1,0 +1,40 @@
+#version 450
+
+// Dynamic Cubemap Time-of-Day / Weather Blend Compute Pass (`Phase 7-C`).
+// Samples `samplerCube` A and B and writes blended output to a 6-layer `image2DArray`.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform BlendCubePushConstants {
+    float blend_ratio;
+    uint reserved0;
+    uint reserved1;
+    uint reserved2;
+} pc; // 16B <= 128B
+
+layout(set = 0, binding = 0) uniform samplerCube u_cube_a;
+layout(set = 0, binding = 1) uniform samplerCube u_cube_b;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2DArray u_cube_out;
+
+vec3 face_uv_to_dir(int face, vec2 uv) {
+    if (face == 0) return normalize(vec3( 1.0, -uv.y, -uv.x));
+    if (face == 1) return normalize(vec3(-1.0, -uv.y,  uv.x));
+    if (face == 2) return normalize(vec3( uv.x,  1.0,  uv.y));
+    if (face == 3) return normalize(vec3( uv.x, -1.0, -uv.y));
+    if (face == 4) return normalize(vec3( uv.x, -uv.y,  1.0));
+    return normalize(vec3(-uv.x, -uv.y, -1.0));
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    ivec3 sz = imageSize(u_cube_out);
+    if (gid.x >= sz.x || gid.y >= sz.y || gid.z >= 6) {
+        return;
+    }
+
+    vec2 uv = ((vec2(gid.xy) + 0.5) / vec2(sz.xy)) * 2.0 - 1.0;
+    vec3 dir = face_uv_to_dir(gid.z, uv);
+    vec4 a = texture(u_cube_a, dir);
+    vec4 b = texture(u_cube_b, dir);
+    imageStore(u_cube_out, gid, mix(a, b, clamp(pc.blend_ratio, 0.0, 1.0)));
+}

@@ -1,0 +1,43 @@
+#version 450
+
+// Bruneton Precomputed Atmosphere — Sky Irradiance LUT Compute (`Phase 7-D`).
+// Bakes hemisphere ground irradiance into `64x16` rgba16f from transmittance LUT.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform AtmoIrradiancePc {
+    vec4 rayleigh_scale; // xyz=beta_R, w=sun_intensity
+    vec4 mie_params;     // xyz=beta_M, w=ground_albedo
+} pc; // 32B <= 128B
+
+layout(set = 0, binding = 0) uniform sampler2D u_transmittance_lut;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_irradiance_lut;
+
+const float PI = 3.14159265359;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(u_irradiance_lut);
+    if (px.x >= sz.x || px.y >= sz.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    float mu_s = uv.x * 2.0 - 1.0;
+    float alt_n = uv.y;
+
+    vec3 trans_sun = texture(u_transmittance_lut, vec2(uv.x, alt_n)).rgb;
+    float sun_vis = smoothstep(-0.18, 0.22, mu_s);
+
+    // Cosine-weighted analytical sky irradiance enriched with twilight warmth.
+    vec3 sky_r = pc.rayleigh_scale.xyz * 95.0;
+    vec3 sky_m = pc.mie_params.xyz * 18.0;
+    vec3 scatter = (sky_r + sky_m) * (0.28 + 0.72 * sun_vis) * trans_sun;
+
+    // Ground bounce contribution.
+    vec3 ground = scatter * pc.mie_params.w * 0.35 * PI;
+    vec3 twilight_floor = vec3(0.015, 0.022, 0.048);
+    vec3 irr = max(scatter + ground, twilight_floor) * pc.rayleigh_scale.w;
+
+    imageStore(u_irradiance_lut, px, vec4(clamp(irr, 0.0, 12.0), 1.0));
+}

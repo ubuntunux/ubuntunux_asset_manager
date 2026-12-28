@@ -1,0 +1,51 @@
+#version 450
+
+// 16-Step Radial Sun/Moon God-Rays Occlusion March (`Phase 7-E`).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform GodRaysPc {
+    vec2 size;
+    vec2 sun_uv;
+    float density;
+    float decay;
+    float intensity;
+    float enabled;
+} pc; // 32B <= 128B
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth_rev_z;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_godrays_out;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.size);
+    if (px.x >= sz.x || px.y >= sz.y) {
+        return;
+    }
+
+    if (pc.enabled < 0.5 || pc.intensity <= 0.001) {
+        imageStore(u_godrays_out, px, vec4(0.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / pc.size;
+    const int STEPS = 16;
+    vec2 delta = (uv - pc.sun_uv) * (clamp(pc.density, 0.05, 1.5) / float(STEPS));
+    vec2 curr = uv;
+    float illum = 1.0;
+    float accum = 0.0;
+
+    for (int i = 0; i < STEPS; ++i) {
+        curr -= delta;
+        vec2 suv = clamp(curr, vec2(0.001), vec2(0.999));
+        float d = texture(u_depth_rev_z, suv).r;
+        // Reversed-Z sky pixels have depth near 0.0.
+        float sky_mask = 1.0 - smoothstep(0.0, 0.002, d);
+        accum += sky_mask * illum;
+        illum *= clamp(pc.decay, 0.75, 0.99);
+    }
+
+    float shaft = (accum / float(STEPS)) * pc.intensity;
+    vec3 col = vec3(1.0, 0.88, 0.65) * clamp(shaft, 0.0, 1.5);
+    imageStore(u_godrays_out, px, vec4(col, 1.0));
+}

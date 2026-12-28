@@ -1,0 +1,44 @@
+#version 450
+
+// 3D Froxel Volumetric Fog — Front-to-Back Beer-Lambert Integrate Pass (`Phase 7-D`).
+// Accumulates scattering (rgb) and transmittance (a) along Z slices into `u_froxel_integrated`.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform FroxelIntegratePc {
+    float far_m;
+    float extinction_scale;
+    float pad0;
+    float pad1;
+} pc; // 16B <= 128B
+
+layout(set = 0, binding = 0) uniform sampler3D u_froxel_raw;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D u_froxel_integrated;
+
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    ivec3 sz = imageSize(u_froxel_integrated);
+    if (xy.x >= sz.x || xy.y >= sz.y) {
+        return;
+    }
+
+    vec3 acc_scatter = vec3(0.0);
+    float trans = 1.0;
+    float prev_z = 0.0;
+
+    for (int z = 0; z < sz.z; ++z) {
+        float next_n = float(z + 1) / float(sz.z);
+        float next_z = (next_n * next_n) * max(pc.far_m, 20.0);
+        float dz = max(next_z - prev_z, 0.05);
+        prev_z = next_z;
+
+        vec4 s = texelFetch(u_froxel_raw, ivec3(xy, z), 0);
+        float ext = max(s.a * pc.extinction_scale, 0.0);
+        float slice_t = exp(-ext * dz);
+        vec3 slice_in = s.rgb * ((1.0 - slice_t) / max(ext, 1e-4));
+
+        acc_scatter += trans * slice_in;
+        trans *= slice_t;
+        imageStore(u_froxel_integrated, ivec3(xy, z), vec4(acc_scatter, trans));
+    }
+}

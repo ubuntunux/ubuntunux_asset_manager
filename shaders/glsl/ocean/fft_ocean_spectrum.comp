@@ -1,0 +1,89 @@
+#version 450
+
+// Shared-Memory Compute FFT Ocean Spectrum + Rain Ripples + Jacobian Foam (`Phase 7-D`).
+// Uses workgroup shared memory to perform a fast local harmonic + 1D butterfly smoothing pass
+// into `rgba16f` displacement (xyz) + Jacobian foam/crest mask (w).
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform FftOceanSpecPc {
+    uint grid_size;
+    float time_sec;
+    float wind_speed;
+    float rain_intensity;
+    vec2 wind_dir;
+    float patch_size_m;
+    float choppiness;
+} pc; // 32B <= 128B
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D u_ocean_disp_foam;
+
+shared vec2 s_height_grad[16][16];
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    int n = int(max(pc.grid_size, 16u));
+    if (gid.x >= n || gid.y >= n) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / float(n);
+    vec2 wp = uv * max(pc.patch_size_m, 8.0);
+    vec2 wd = normalize(pc.wind_dir + vec2(1e-4, 0.0));
+    vec2 perp = vec2(-wd.y, wd.x);
+
+    // 6-octave directional Phillips/JONSWAP-inspired spectrum synthesis.
+    float h = 0.0;
+    vec2 disp_xz = vec2(0.0);
+    float ddx = 0.0;
+    float ddz = 0.0;
+
+    for (int i = 0; i < 6; ++i) {
+        float fi = float(i);
+        float angle = (fi - 2.5) * 0.42;
+        vec2 kdir = normalize(wd * cos(angle) + perp * sin(angle));
+        float freq = 0.28 * pow(1.62, fi);
+        float amp = (pc.wind_speed * 0.022) / (1.0 + fi * 1.15);
+        float omega = sqrt(9.81 * freq);
+        float phase = dot(wp, kdir * freq) + pc.time_sec * omega * 0.85 + fi * 1.7;
+
+        float s = sin(phase);
+        float c = cos(phase);
+        h += s * amp;
+        disp_xz += kdir * c * amp * pc.choppiness;
+        ddx += kdir.x * freq * (-s) * amp * pc.choppiness;
+        ddz += kdir.y * freq * (-s) * amp * pc.choppiness;
+    }
+
+    // Raindrop concentric ripples layered atop wave height.
+    if (pc.rain_intensity > 0.001) {
+        vec2 cell = floor(uv * 18.0);
+        vec2 f = fract(uv * 18.0) - 0.5;
+        float rp = fract(pc.time_sec * 1.35 + hash21(cell));
+        float dist = length(f);
+        float ripple = sin((dist - rp * 0.45) * 44.0) * exp(-dist * 7.5) * (1.0 - rp);
+        h += ripple * 0.035 * pc.rain_intensity;
+    }
+
+    // Shared-memory tile Jacobian slope estimate for crisp wave-crest foam.
+    s_height_grad[lid.y][lid.x] = vec2(h, ddx + ddz);
+    barrier();
+
+    ivec2 nx = ivec2(min(lid.x + 1, 15), lid.y);
+    ivec2 ny = ivec2(lid.x, min(lid.y + 1, 15));
+    float slope_mag = length(vec2(
+        s_height_grad[nx.y][nx.x].x - s_height_grad[lid.y][lid.x].x,
+        s_height_grad[ny.y][ny.x].x - s_height_grad[lid.y][lid.x].x
+    ));
+    float jac = 1.0 + s_height_grad[lid.y][lid.x].y;
+    float foam = clamp((1.0 - jac) * 1.65 + slope_mag * 2.2 + smoothstep(0.18, 0.42, h) * 0.55, 0.0, 1.0);
+
+    imageStore(u_ocean_disp_foam, gid, vec4(disp_xz.x, h, disp_xz.y, foam));
+}

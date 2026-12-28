@@ -1,0 +1,59 @@
+#version 450
+
+// Bruneton Precomputed Atmosphere — Transmittance LUT Compute (`Phase 7-D`).
+// Bakes Rayleigh + Mie + Ozone optical depth transmittance into `256x64` rgba16f.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform AtmoTransmittancePc {
+    vec4 rayleigh_scale_h; // xyz=beta_R, w=H_R (km)
+    vec4 mie_scale_h;      // xyz=beta_M_ext, w=H_M (km)
+    vec4 ozone_planet;     // x=ozone_scale, y=R_bottom (km), z=R_top (km), w=sun_intensity
+} pc; // 48B <= 128B
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D u_transmittance_lut;
+
+float ray_sphere_dist(float r, float mu, float radius) {
+    float disc = r * r * (mu * mu - 1.0) + radius * radius;
+    return max(-r * mu + sqrt(max(disc, 0.0)), 0.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(u_transmittance_lut);
+    if (px.x >= sz.x || px.y >= sz.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    float r_bot = max(pc.ozone_planet.y, 6000.0);
+    float r_top = max(pc.ozone_planet.z, r_bot + 40.0);
+
+    float mu = clamp(uv.x * 2.0 - 1.0, -1.0, 1.0);
+    float r = mix(r_bot, r_top, uv.y * uv.y);
+
+    float dist_top = ray_sphere_dist(r, mu, r_top);
+    const int STEPS = 32;
+    float dt = dist_top / float(STEPS);
+
+    vec3 od_r = vec3(0.0);
+    vec3 od_m = vec3(0.0);
+    float od_o = 0.0;
+    float h_r = max(pc.rayleigh_scale_h.w, 1.0);
+    float h_m = max(pc.mie_scale_h.w, 0.2);
+
+    for (int i = 0; i < STEPS; ++i) {
+        float t = (float(i) + 0.5) * dt;
+        float r_i = sqrt(t * t + 2.0 * r * mu * t + r * r);
+        float alt = max(r_i - r_bot, 0.0);
+        od_r += exp(-alt / h_r) * dt;
+        od_m += exp(-alt / h_m) * dt;
+        float ozone_d = max(0.0, 1.0 - abs(alt - 25.0) / 15.0);
+        od_o += ozone_d * dt;
+    }
+
+    vec3 beta_o = vec3(0.000650, 0.001881, 0.000085) * pc.ozone_planet.x;
+    vec3 tau = pc.rayleigh_scale_h.xyz * od_r + pc.mie_scale_h.xyz * od_m + beta_o * od_o;
+    vec3 trans = exp(-clamp(tau, vec3(0.0), vec3(40.0)));
+    imageStore(u_transmittance_lut, px, vec4(trans, 1.0));
+}
