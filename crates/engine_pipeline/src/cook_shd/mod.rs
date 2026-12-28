@@ -27,8 +27,8 @@ pub use suite::{
     compile_phase7e_shader_suite, compile_phase7f_core_binaries, compile_phase7f_shader_suite,
 };
 pub use suite_fx::{
-    Phase9bCoreBinaries, Phase9bShaderSuiteReport, compile_phase9b_core_binaries,
-    compile_phase9b_shader_suite,
+    Phase9bCoreBinaries, Phase9bShaderSuiteReport, compile_full_graphics_extras,
+    compile_phase9b_core_binaries, compile_phase9b_shader_suite,
 };
 pub use toolchain::{PINNED_SLANG_VERSION, ShaderToolchainStatus, probe_shader_toolchain};
 

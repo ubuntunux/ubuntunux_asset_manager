@@ -80,3 +80,19 @@ pub fn compile_phase9b_shader_suite(
 ) -> Result<Phase9bShaderSuiteReport, ShaderCookError> {
     Ok(compile_phase9b_core_binaries(shaders_dir)?.report)
 }
+
+/// Compiles and `spirq`-reflects the additive HDR deferred lighting and
+/// atmosphere+froxel deferred composite shaders used by the unified real-time pipeline.
+pub fn compile_full_graphics_extras(
+    shaders_dir: &Path,
+) -> Result<(CompiledShader, CompiledShader), ShaderCookError> {
+    let deferred_lit_hdr_cs = compile_glsl(
+        &shaders_dir.join("glsl/lighting/deferred_lighting_hdr.comp"),
+        Some(ShaderStage::Compute),
+    )?;
+    let atmo_deferred_composite_cs = compile_glsl(
+        &shaders_dir.join("glsl/atmosphere/atmo_deferred_composite.comp"),
+        Some(ShaderStage::Compute),
+    )?;
+    Ok((deferred_lit_hdr_cs, atmo_deferred_composite_cs))
+}
