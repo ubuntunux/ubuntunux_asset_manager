@@ -1,0 +1,70 @@
+#version 450
+
+// Bruneton Multi-Scattering 32x32 LUT Baker (`rgba16f`).
+// Integrates 2nd-order isotropic scattering and f_ms over 16 sphere directions x 8 ray steps,
+// returning `L_ms = L_2nd / (1.0 - f_ms)`.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_transmittance_lut;
+layout(set = 0, binding = 1) uniform sampler2D u_irradiance_lut;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_multiscatter_lut;
+
+const float PI = 3.14159265359;
+const float R_GROUND = 6360.0;
+const float R_TOP = 6420.0;
+
+vec3 sphere_dir(uint i, uint n) {
+    float z = 1.0 - 2.0 * (float(i) + 0.5) / float(n);
+    float r = sqrt(max(1.0 - z * z, 0.0));
+    float phi = float(i) * 2.39996323;
+    return vec3(cos(phi) * r, z, sin(phi) * r);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(u_multiscatter_lut);
+    if (gid.x >= sz.x || gid.y >= sz.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(sz);
+    float mu_s = uv.x * 2.0 - 1.0;
+    float h_norm = uv.y;
+    float alt = h_norm * (R_TOP - R_GROUND);
+
+    vec3 beta_r = vec3(5.8e-3, 13.5e-3, 33.1e-3);
+    vec3 beta_m = vec3(21.0e-3);
+    vec3 l_2nd = vec3(0.0);
+    vec3 f_ms = vec3(0.0);
+
+    const uint DIRS = 16u;
+    const uint STEPS = 8u;
+    for (uint di = 0u; di < DIRS; ++di) {
+        vec3 dir = sphere_dir(di, DIRS);
+        float max_d = (dir.y > 0.0) ? 140.0 : 45.0;
+        float dt = max_d / float(STEPS);
+        vec3 trans = vec3(1.0);
+        for (uint si = 0u; si < STEPS; ++si) {
+            float t = (float(si) + 0.5) * dt;
+            float h_s = max(alt + dir.y * t, 0.0);
+            float d_r = exp(-h_s / 8.0);
+            float d_m = exp(-h_s / 1.2);
+            vec3 ext = beta_r * d_r + beta_m * d_m * 1.1;
+            vec3 scat = beta_r * d_r + beta_m * d_m;
+            vec3 step_t = exp(-ext * dt);
+            vec3 sun_t = texture(u_transmittance_lut, vec2(mu_s * 0.5 + 0.5, clamp(h_s / 60.0, 0.0, 1.0))).rgb;
+            vec3 s_int = (scat / max(ext, vec3(1e-5))) * (1.0 - step_t);
+            l_2nd += trans * sun_t * s_int * (1.0 / (4.0 * PI));
+            f_ms += trans * s_int * (1.0 / (4.0 * PI));
+            trans *= step_t;
+        }
+    }
+
+    float inv_dirs = (4.0 * PI) / float(DIRS);
+    l_2nd *= inv_dirs;
+    f_ms *= inv_dirs;
+    vec3 irr = texture(u_irradiance_lut, vec2(mu_s * 0.5 + 0.5, h_norm)).rgb;
+    vec3 ms = (l_2nd + irr * 0.06) / max(vec3(1.0) - clamp(f_ms, vec3(0.0), vec3(0.85)), vec3(0.15));
+    imageStore(u_multiscatter_lut, gid, vec4(clamp(ms, vec3(0.0), vec3(8.0)), 1.0));
+}

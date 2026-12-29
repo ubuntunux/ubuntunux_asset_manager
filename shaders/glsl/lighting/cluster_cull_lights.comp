@@ -1,0 +1,98 @@
+#version 450
+
+// 3D Clustered Light Culling (`16 x 9 x 16` = 2304 clusters, max 32 lights/cluster).
+// Packs each cluster slot as 33 uints: `[base + 0] = count`, `[base + 1..32] = light indices`.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+struct LightDataGpu {
+    vec4 position_radius; // xyz = camera-relative position, w = radius
+    vec4 color_intensity; // rgb = linear color, w = intensity
+    vec4 dir_type;        // xyz = spot dir, w = type (0=point, 1=spot)
+}; // 48B
+
+layout(set = 0, binding = 0) uniform ClusterCameraUbo {
+    mat4 view_cam_rel;            // 64
+    mat4 inv_proj;                // 64
+    vec4 screen_near_far;         // 16: x=width, y=height, z=near, w=far
+    uvec4 cluster_dims_lights;    // 16: xyz=dims (16,9,16), w=light_count
+} u_clu; // 160B
+
+layout(set = 0, binding = 1, std430) readonly buffer LightBuffer {
+    LightDataGpu lights[];
+} b_lights;
+
+layout(set = 0, binding = 2, std430) writeonly buffer ClusterLightGrid {
+    uint data[];
+} b_grid;
+
+const uint MAX_LIGHTS_PER_CLUSTER = 32u;
+const uint CLUSTER_STRIDE = 33u;
+
+vec3 screen_to_view(vec2 uv, float depth_rev_z) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, depth_rev_z, 1.0);
+    vec4 vp = u_clu.inv_proj * clip;
+    return vp.xyz / max(abs(vp.w), 1e-5);
+}
+
+vec3 ray_at_view_z(vec3 dir, float target_z) {
+    float t = target_z / (abs(dir.z) > 1e-4 ? dir.z : 1e-4);
+    return dir * t;
+}
+
+bool sphere_hits_aabb(vec3 c, float r, vec3 bmin, vec3 bmax) {
+    vec3 closest = clamp(c, bmin, bmax);
+    vec3 d = c - closest;
+    return dot(d, d) <= r * r;
+}
+
+void main() {
+    uvec3 cid = gl_GlobalInvocationID;
+    uvec3 dims = u_clu.cluster_dims_lights.xyz;
+    if (cid.x >= dims.x || cid.y >= dims.y || cid.z >= dims.z) {
+        return;
+    }
+
+    vec2 uv_min = vec2(cid.xy) / vec2(dims.xy);
+    vec2 uv_max = vec2(cid.xy + 1u) / vec2(dims.xy);
+    // Perspective LH view ray direction (z > 0 forward).
+    vec3 r0 = screen_to_view(vec2(uv_min.x, uv_min.y), 0.5);
+    vec3 r1 = screen_to_view(vec2(uv_max.x, uv_min.y), 0.5);
+    vec3 r2 = screen_to_view(vec2(uv_min.x, uv_max.y), 0.5);
+    vec3 r3 = screen_to_view(vec2(uv_max.x, uv_max.y), 0.5);
+
+    float near_m = max(u_clu.screen_near_far.z, 0.1);
+    float far_m = max(u_clu.screen_near_far.w, near_m + 1.0);
+    float f0 = float(cid.z) / float(dims.z);
+    float f1 = float(cid.z + 1u) / float(dims.z);
+    float z_near = near_m * pow(far_m / near_m, f0);
+    float z_far = near_m * pow(far_m / near_m, f1);
+
+    vec3 p0n = ray_at_view_z(r0, z_near);
+    vec3 p1n = ray_at_view_z(r1, z_near);
+    vec3 p2n = ray_at_view_z(r2, z_near);
+    vec3 p3n = ray_at_view_z(r3, z_near);
+    vec3 p0f = ray_at_view_z(r0, z_far);
+    vec3 p1f = ray_at_view_z(r1, z_far);
+    vec3 p2f = ray_at_view_z(r2, z_far);
+    vec3 p3f = ray_at_view_z(r3, z_far);
+
+    vec3 bmin = min(min(min(p0n, p1n), min(p2n, p3n)), min(min(p0f, p1f), min(p2f, p3f)));
+    vec3 bmax = max(max(max(p0n, p1n), max(p2n, p3n)), max(max(p0f, p1f), max(p2f, p3f)));
+
+    uint flat_idx = (cid.z * dims.y + cid.y) * dims.x + cid.x;
+    uint base = flat_idx * CLUSTER_STRIDE;
+    uint count = 0u;
+    uint l_count = u_clu.cluster_dims_lights.w;
+
+    for (uint i = 0u; i < l_count && count < MAX_LIGHTS_PER_CLUSTER; ++i) {
+        LightDataGpu ld = b_lights.lights[i];
+        vec3 lv = (u_clu.view_cam_rel * vec4(ld.position_radius.xyz, 1.0)).xyz;
+        float rad = max(ld.position_radius.w, 0.05);
+        if (sphere_hits_aabb(lv, rad, bmin, bmax)) {
+            b_grid.data[base + 1u + count] = i;
+            count += 1u;
+        }
+    }
+    b_grid.data[base] = count;
+}

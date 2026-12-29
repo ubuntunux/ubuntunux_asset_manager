@@ -1,0 +1,108 @@
+#version 450
+
+// True 2D FFT Ocean Spectrum Initialization + Time Dispersion (`StoneAge Ultra`).
+// Outputs conjugate-symmetric complex Fourier amplitudes H(k,t), dH/dx, Dx(k,t), Dz(k,t)
+// for a 256x256 radix-2 butterfly IFFT pass (`fft_ocean_butterfly.comp`).
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform FftInitPc {
+    uint grid_size;
+    float time_sec;
+    float wind_speed;
+    float patch_size_m;
+    vec2 wind_dir;
+    float choppiness;
+    float rain_intensity;
+} pc; // 32B <= 128B
+
+layout(set = 0, binding = 0, rgba32f) uniform writeonly image2D u_spec_height;
+layout(set = 0, binding = 1, rgba32f) uniform writeonly image2D u_spec_disp_xz;
+
+const float PI = 3.14159265359;
+const float GRAVITY = 9.81;
+
+vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+vec2 gaussian_pair(ivec2 id) {
+    vec2 u = max(hash22(vec2(id) + vec2(17.3, 41.9)), vec2(1e-5));
+    float r = sqrt(-2.0 * log(u.x));
+    float a = 2.0 * PI * u.y;
+    return vec2(r * cos(a), r * sin(a));
+}
+
+vec2 c_mul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+vec2 c_conj(vec2 a) {
+    return vec2(a.x, -a.y);
+}
+
+float phillips_spectrum(vec2 k, vec2 wd, float wind_speed) {
+    float k_len = length(k);
+    if (k_len < 1e-4) {
+        return 0.0;
+    }
+    float k2 = k_len * k_len;
+    float k4 = k2 * k2;
+    float L = (wind_speed * wind_speed) / GRAVITY;
+    float L2 = L * L;
+    vec2 k_dir = k / k_len;
+    float kw = dot(k_dir, wd);
+    float kw2 = kw * kw;
+    float amp = 0.0085;
+    float damp = 0.001 * L2;
+    float p = amp * (exp(-1.0 / max(k2 * L2, 1e-5)) / max(k4, 1e-6)) * kw2 * exp(-k2 * damp);
+    // Slight directional suppression against opposite wind waves.
+    if (kw < 0.0) {
+        p *= 0.25;
+    }
+    return max(p, 0.0);
+}
+
+vec2 h0_at(ivec2 k_idx, int n, vec2 wd, float wind_speed, float patch_m) {
+    ivec2 centered = k_idx - ivec2(n / 2);
+    vec2 k = (2.0 * PI / max(patch_m, 4.0)) * vec2(centered);
+    float ph = phillips_spectrum(k, wd, wind_speed);
+    vec2 xi = gaussian_pair(k_idx);
+    return xi * sqrt(ph * 0.5);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int n = int(pc.grid_size);
+    if (gid.x >= n || gid.y >= n) {
+        return;
+    }
+
+    vec2 wd = normalize(pc.wind_dir + vec2(1e-5, 0.0));
+    ivec2 centered = gid - ivec2(n / 2);
+    vec2 k = (2.0 * PI / max(pc.patch_size_m, 4.0)) * vec2(centered);
+    float k_len = length(k);
+
+    // Conjugate-symmetric wavevector index (-k wrapped in [0..n-1]).
+    ivec2 neg_idx = ivec2((n - gid.x) & (n - 1), (n - gid.y) & (n - 1));
+    vec2 h0 = h0_at(gid, n, wd, pc.wind_speed, pc.patch_size_m);
+    vec2 h0_conj = c_conj(h0_at(neg_idx, n, wd, pc.wind_speed, pc.patch_size_m));
+
+    float omega = sqrt(GRAVITY * max(k_len, 1e-4));
+    float phase = omega * pc.time_sec;
+    vec2 e_pos = vec2(cos(phase), sin(phase));
+    vec2 e_neg = vec2(e_pos.x, -e_pos.y);
+
+    vec2 ht = c_mul(h0, e_pos) + c_mul(h0_conj, e_neg);
+    vec2 dhy_dx = c_mul(vec2(0.0, k.x), ht);
+
+    vec2 inv_k = (k_len > 1e-4) ? (k / k_len) : vec2(0.0);
+    // Choppy displacement: -i * (k / |k|) * h(k,t)
+    vec2 dx = c_mul(vec2(0.0, -inv_k.x), ht) * pc.choppiness;
+    vec2 dz = c_mul(vec2(0.0, -inv_k.y), ht) * pc.choppiness;
+
+    imageStore(u_spec_height, gid, vec4(ht, dhy_dx));
+    imageStore(u_spec_disp_xz, gid, vec4(dx, dz));
+}

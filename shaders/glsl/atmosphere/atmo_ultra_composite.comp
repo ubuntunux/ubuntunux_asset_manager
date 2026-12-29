@@ -1,0 +1,162 @@
+#version 450
+
+// Bruneton Multi-Scattering Sky Dome + Volumetric Cumulus Clouds + Aerial Perspective
+// + 3D Froxel Volumetric Fog composite over Linear-HDR Deferred Lighting output.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform SkyCompositeUniform {
+    mat4 inv_view_proj_cam_rel; // 64
+    vec4 sun_dir_intensity;     // 16: xyz=toward sun, w=intensity
+    vec4 moon_dir_intensity;    // 16: xyz=toward moon, w=intensity
+    vec4 sky_params;            // 16: x=cloud_coverage, y=exposure, z=time_sec, w=fog_enabled
+    vec4 screen_size_inv;       // 16: xy=size, zw=inv size
+    vec4 camera_params;         // 16: x=near, y=far, z=aerial_persp_scale, w=mie_g
+} u_sky; // 144B
+
+layout(set = 0, binding = 1) uniform sampler2D u_transmittance_lut;
+layout(set = 0, binding = 2) uniform sampler2D u_irradiance_lut;
+layout(set = 0, binding = 3) uniform sampler3D u_scattering_lut;
+layout(set = 0, binding = 4) uniform sampler3D u_froxel_integrated;
+layout(set = 0, binding = 5) uniform sampler2D u_depth;
+layout(set = 0, binding = 6) uniform sampler2D u_deferred_lit;
+layout(set = 0, binding = 7) uniform sampler2D u_opaque_normal;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D u_hdr_out;
+layout(set = 0, binding = 9) uniform sampler2D u_multiscatter_lut;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float noise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+        f.y
+    );
+}
+
+float fbm6(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 6; ++i) {
+        v += a * noise2(p);
+        p = p * 2.03 + vec2(17.1, 31.7);
+        a *= 0.5;
+    }
+    return v;
+}
+
+vec3 reconstruct_dir(vec2 uv, float d) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, d, 1.0);
+    vec4 wp = u_sky.inv_view_proj_cam_rel * clip;
+    return wp.xyz / max(abs(wp.w), 1e-6);
+}
+
+vec3 eval_sky(vec3 dir) {
+    vec3 sun_d = normalize(u_sky.sun_dir_intensity.xyz);
+    vec3 moon_d = normalize(u_sky.moon_dir_intensity.xyz);
+    float mu_v = clamp(dir.y, -1.0, 1.0);
+    float mu_s = clamp(sun_d.y, -1.0, 1.0);
+
+    vec4 sc = texture(u_scattering_lut, vec3(mu_v * 0.5 + 0.5, mu_s * 0.5 + 0.5, 0.08));
+    vec3 t_sun = texture(u_transmittance_lut, vec2(mu_s * 0.5 + 0.5, 0.08)).rgb;
+    vec3 irr = texture(u_irradiance_lut, vec2(mu_s * 0.5 + 0.5, 0.08)).rgb;
+    vec3 ms = texture(u_multiscatter_lut, vec2(mu_s * 0.5 + 0.5, clamp(mu_v * 0.5 + 0.2, 0.0, 1.0))).rgb;
+
+    float cos_sun = dot(dir, sun_d);
+    float g = clamp(u_sky.camera_params.w, -0.85, 0.85);
+    float mie_p = (1.0 - g * g) / (12.56637 * pow(max(1.0 + g * g - 2.0 * g * cos_sun, 1e-4), 1.5));
+
+    float day_f = smoothstep(-0.14, 0.25, mu_s);
+    float twi_f = exp(-pow((mu_s - 0.04) / 0.14, 2.0));
+    float hor_f = pow(1.0 - abs(mu_v), 3.0);
+
+    vec3 day_col = mix(vec3(0.08, 0.30, 0.85), vec3(0.01, 0.08, 0.42), clamp(mu_v * 1.4, 0.0, 1.0));
+    vec3 twi_col = mix(vec3(1.38, 0.30, 0.09), vec3(0.18, 0.08, 0.40), clamp(mu_v * 1.6, 0.0, 1.0));
+    vec3 night_col = mix(vec3(0.02, 0.036, 0.09), vec3(0.005, 0.009, 0.03), clamp(mu_v * 1.8, 0.0, 1.0));
+
+    vec3 sky = mix(night_col, day_col, day_f);
+    sky = mix(sky, twi_col, twi_f * (0.68 + 0.32 * hor_f));
+    // Multi-scattering contribution lifts horizon glow naturally without washing zenith blue.
+    sky += sc.rgb * 0.08 + irr * 0.02 * hor_f + ms * (0.05 + 0.16 * hor_f) * day_f;
+    sky += t_sun * sc.a * mie_p * u_sky.sun_dir_intensity.w * 0.16;
+
+    float sun_disc = smoothstep(0.9990, 0.9996, cos_sun);
+    float sun_halo = pow(max(cos_sun, 0.0), 42.0) * 1.35;
+    sky += (sun_disc * 4.2 + sun_halo * 0.55) * t_sun * u_sky.sun_dir_intensity.w * smoothstep(-0.08, 0.08, mu_s);
+
+    float night_vis = 1.0 - smoothstep(-0.18, 0.12, mu_s);
+    float cos_moon = dot(dir, moon_d);
+    sky += (smoothstep(0.9985, 0.9992, cos_moon) * 2.2 + pow(max(cos_moon, 0.0), 64.0) * 0.35)
+         * vec3(0.75, 0.85, 1.0) * u_sky.moon_dir_intensity.w * (0.35 + 0.65 * night_vis);
+
+    if (mu_v > 0.02 && night_vis > 0.01) {
+        vec2 star_uv = dir.xz / max(mu_v + 0.15, 0.15) * 90.0;
+        float s_cell = hash21(floor(star_uv));
+        if (s_cell > 0.992) {
+            float twinkle = 0.7 + 0.3 * sin(u_sky.sky_params.z * 2.2 + s_cell * 300.0);
+            sky += vec3(0.85, 0.90, 1.0) * twinkle * night_vis * smoothstep(0.02, 0.25, mu_v) * 1.8;
+        }
+    }
+
+    // 6-octave volumetric sunlit/silver-lined cumulus cloud layer (crisp puffy coverage over blue sky).
+    if (mu_v > 0.01 && u_sky.sky_params.x > 0.01) {
+        float cov_param = clamp(u_sky.sky_params.x, 0.0, 1.0);
+        vec2 cuv = dir.xz / (mu_v + 0.22) * 1.35 + vec2(u_sky.sky_params.z * 0.022, u_sky.sky_params.z * 0.008);
+        float c_base = fbm6(cuv);
+        float c_light = fbm6(cuv + sun_d.xz * 0.20);
+        float cov = smoothstep(0.76 - cov_param * 0.38, 0.90 - cov_param * 0.38, c_base);
+        float lit_f = clamp(0.45 + (c_base - c_light) * 3.8, 0.16, 1.45);
+        float silver = pow(max(cos_sun, 0.0), 10.0) * (1.0 - cov * 0.55) * 0.85;
+        vec3 cloud_shadow = mix(vec3(0.08, 0.11, 0.20), vec3(0.28, 0.38, 0.58), day_f);
+        vec3 cloud_sun = mix(vec3(0.18, 0.22, 0.34), vec3(1.85, 1.78, 1.66), day_f);
+        cloud_sun = mix(cloud_sun, vec3(1.65, 0.68, 0.32), twi_f * 0.8);
+        vec3 cloud_col = mix(cloud_shadow, cloud_sun, clamp(lit_f, 0.0, 1.0)) + vec3(silver) * t_sun;
+        float fade = smoothstep(0.01, 0.14, mu_v);
+        sky = mix(sky, cloud_col, clamp(cov * fade * 0.94, 0.0, 0.96));
+    }
+
+    if (mu_v < 0.0) {
+        sky *= exp(mu_v * 2.8);
+    }
+    return max(sky, vec3(0.0));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(u_sky.screen_size_inv.xy);
+    if (px.x >= sz.x || px.y >= sz.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) * u_sky.screen_size_inv.zw;
+    float depth = texelFetch(u_depth, px, 0).r;
+    vec3 ray = reconstruct_dir(uv, max(depth, 0.001));
+    float dist = length(ray);
+    vec3 dir = ray / max(dist, 1e-5);
+
+    vec3 color;
+    if (depth <= 1e-5) {
+        color = eval_sky(dir);
+    } else {
+        color = texelFetch(u_deferred_lit, px, 0).rgb;
+        float ap = 1.0 - exp(-dist * max(u_sky.camera_params.z, 0.001));
+        vec3 ap_sky = eval_sky(vec3(dir.x, max(dir.y, 0.05), dir.z));
+        color = mix(color, ap_sky, clamp(ap * 0.55, 0.0, 0.72));
+    }
+
+    if (u_sky.sky_params.w > 0.5) {
+        float far_m = max(u_sky.camera_params.y, 20.0);
+        float z_slice = (depth <= 1e-5) ? 0.98 : clamp(sqrt(dist / far_m), 0.0, 0.98);
+        vec4 fog = texture(u_froxel_integrated, vec3(uv, z_slice));
+        color = color * clamp(fog.a, 0.0, 1.0) + fog.rgb;
+    }
+
+    imageStore(u_hdr_out, px, vec4(clamp(color, vec3(0.0), vec3(64.0)), 1.0));
+}

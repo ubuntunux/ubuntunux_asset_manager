@@ -1,0 +1,39 @@
+#version 450
+
+// Karis-weighted 2x2 HDR SceneColor Mip-Chain Downsampler (`rgba16f`).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform DownsampleMipPc {
+    uint dst_w;
+    uint dst_h;
+    float inv_w;
+    float inv_h;
+} pc; // 16B <= 128B
+
+layout(set = 0, binding = 0) uniform sampler2D u_src_mip;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_dst_mip;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 karis(vec3 c) {
+    return c / (1.0 + luma(c));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.dst_w) || gid.y >= int(pc.dst_h)) {
+        return;
+    }
+    vec2 uv = (vec2(gid) + 0.5) * vec2(pc.inv_w, pc.inv_h);
+    vec2 hs = vec2(pc.inv_w, pc.inv_h) * 0.25;
+    vec3 c0 = karis(texture(u_src_mip, uv + vec2(-hs.x, -hs.y)).rgb);
+    vec3 c1 = karis(texture(u_src_mip, uv + vec2( hs.x, -hs.y)).rgb);
+    vec3 c2 = karis(texture(u_src_mip, uv + vec2(-hs.x,  hs.y)).rgb);
+    vec3 c3 = karis(texture(u_src_mip, uv + vec2( hs.x,  hs.y)).rgb);
+    vec3 avg = (c0 + c1 + c2 + c3) * 0.25;
+    float lum = clamp(luma(avg), 0.0, 0.99);
+    imageStore(u_dst_mip, gid, vec4(avg / max(1.0 - lum * 0.5, 0.5), 1.0));
+}
