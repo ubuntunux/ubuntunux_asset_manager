@@ -1,25 +1,15 @@
 #version 450
 
-// GPU-Driven Frustum + Real Projected-Sphere Prev-Frame Reversed-Z Hi-Z Occlusion Culling.
-// Reads `InstanceDataGpu` (176B) directly from the global SSBO and compacts visible commands.
+// True 2-Pass GPU-Driven Frustum + Multi-Mip Screen-Space AABB Reversed-Z Hi-Z Occlusion Culler.
+// Supports 6 G-Buffer archetype buckets (`0..=5`) in one shared indirect command buffer with
+// per-bucket atomic draw counts for both Pass-1 (prev-frame Hi-Z) and Pass-2 (curr-frame Hi-Z).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-
-layout(push_constant) uniform CullUltraParams {
-    uint instance_count;
-    uint hiz_width;
-    uint hiz_height;
-    uint hiz_mip_count;
-    float near_plane;
-    uint enable_hiz;
-    uint pad0;
-    uint pad1;
-} pc; // 32B <= 128B
 
 struct InstanceDataGpu {
     mat4 camera_relative_model;      // 64
     mat4 prev_camera_relative_model; // 64
     vec4 bounds_center_radius;       // 16: xyz=cam-rel center, w=sphere radius
-    uvec4 mesh_material_skin;        // 16
+    uvec4 mesh_material_skin;        // 16: z = archetype_bucket (0..5)
     uvec4 draw_cmd_template;         // 16: x=index_count, y=first_index, z=vertex_offset_bits, w=entity_id
 };
 
@@ -41,84 +31,95 @@ layout(std430, set = 0, binding = 2) writeonly buffer IndirectBuf {
     DrawIndexedIndirectCmd indirect_cmds[];
 };
 
+// 64 bytes: byte offsets 0..24 = Pass-1 counts per bucket (0..5), 24 = culled, 28 = rejected,
+// 32..56 = Pass-2 recovered counts per bucket (0..5), 56 = total_pass2_recovered, 60 = total_visible.
 layout(std430, set = 0, binding = 3) buffer CounterBuf {
-    uint visible_count;
+    uint bucket_visible[6];
+    uint culled_count;
+    uint rejected_count;
+    uint bucket_pass2_visible[6];
+    uint pass2_recovered;
+    uint total_visible;
 };
 
-layout(set = 0, binding = 4) uniform CullCameraUbo {
-    mat4 prev_view_proj_cam_rel; // 64
-    vec4 frustum_planes[6];      // 96
-} u_cam; // 160B
+layout(set = 0, binding = 4) uniform CullUniform {
+    mat4 prev_view_proj;     // prev VP used in Pass-1
+    mat4 curr_view_proj;     // curr VP used in Pass-2
+    vec4 frustum_planes[6];  // 96B
+    uvec4 hiz_dims;          // x=hiz_w, y=hiz_h, z=max_mip, w=enable_hiz
+    vec4 z_cfg;              // x=near_plane, y=pad, z=pad, w=pad
+} u_cull;
+
+layout(std430, set = 0, binding = 5) buffer RejectedBuf {
+    uint rejected_indices[];
+};
+
+layout(push_constant) uniform CullBucketPc {
+    uint base_instance;
+    uint instance_count;
+    uint cmd_offset;
+    uint bucket_and_pass; // low 16 bits = bucket (0..5), bit 16 = pass_mode (0/1)
+} pc;
 
 bool frustum_sphere_visible(vec3 c, float r) {
     for (int i = 0; i < 6; ++i) {
-        if (dot(u_cam.frustum_planes[i].xyz, c) + u_cam.frustum_planes[i].w < -r) {
+        if (dot(u_cull.frustum_planes[i].xyz, c) + u_cull.frustum_planes[i].w < -r) {
             return false;
         }
     }
     return true;
 }
 
-bool hiz_sphere_occluded(vec3 center, float radius) {
-    vec2 min_uv = vec2(1.0);
-    vec2 max_uv = vec2(0.0);
-    float max_ndc_z = 0.0; // Reversed-Z: larger = nearer
+bool is_hiz_occluded(vec3 center, float radius, mat4 vp) {
+    if (u_cull.hiz_dims.w == 0u || u_cull.hiz_dims.x == 0u || u_cull.hiz_dims.y == 0u) {
+        return false;
+    }
+    vec3 bmin = center - vec3(radius);
+    vec3 bmax = center + vec3(radius);
+    float near_p = max(u_cull.z_cfg.x, 0.02);
+
+    vec2 uv_min = vec2(1.0);
+    vec2 uv_max = vec2(0.0);
+    float max_rev_z = 0.0;
 
     for (int i = 0; i < 8; ++i) {
-        vec3 corner = center + vec3(
-            ((i & 1) != 0) ? radius : -radius,
-            ((i & 2) != 0) ? radius : -radius,
-            ((i & 4) != 0) ? radius : -radius
+        vec3 corner = vec3(
+            (i & 1) != 0 ? bmax.x : bmin.x,
+            (i & 2) != 0 ? bmax.y : bmin.y,
+            (i & 4) != 0 ? bmax.z : bmin.z
         );
-        vec4 clip = u_cam.prev_view_proj_cam_rel * vec4(corner, 1.0);
-        if (clip.w <= max(pc.near_plane, 0.05)) {
-            return false; // Intersects near plane — keep visible conservatively.
+        vec4 clip = vp * vec4(corner, 1.0);
+        if (clip.w <= near_p) {
+            return false;
         }
         vec3 ndc = clip.xyz / clip.w;
         vec2 uv = ndc.xy * 0.5 + 0.5;
-        min_uv = min(min_uv, uv);
-        max_uv = max(max_uv, uv);
-        max_ndc_z = max(max_ndc_z, ndc.z);
+        uv_min = min(uv_min, uv);
+        uv_max = max(uv_max, uv);
+        max_rev_z = max(max_rev_z, ndc.z);
     }
 
-    min_uv = clamp(min_uv, vec2(0.0), vec2(1.0));
-    max_uv = clamp(max_uv, vec2(0.0), vec2(1.0));
-    vec2 rect_px = (max_uv - min_uv) * vec2(float(pc.hiz_width), float(pc.hiz_height));
-    float max_dim = max(max(rect_px.x, rect_px.y), 1.0);
-    float max_mip = float(max(pc.hiz_mip_count, 1u) - 1u);
-    float mip = clamp(ceil(log2(max_dim)), 0.0, max_mip);
+    uv_min = clamp(uv_min, vec2(0.0), vec2(1.0));
+    uv_max = clamp(uv_max, vec2(0.0), vec2(1.0));
+    if (uv_max.x <= uv_min.x || uv_max.y <= uv_min.y) {
+        return false;
+    }
 
-    // Sample 4 corners of projected box in Min-Z pyramid (Reversed-Z: min = farthest occluder).
-    float d0 = textureLod(u_hiz_pyramid, vec2(min_uv.x, min_uv.y), mip).r;
-    float d1 = textureLod(u_hiz_pyramid, vec2(max_uv.x, min_uv.y), mip).r;
-    float d2 = textureLod(u_hiz_pyramid, vec2(min_uv.x, max_uv.y), mip).r;
-    float d3 = textureLod(u_hiz_pyramid, vec2(max_uv.x, max_uv.y), mip).r;
-    float min_hiz = min(min(d0, d1), min(d2, d3));
+    vec2 rect_px = (uv_max - uv_min) * vec2(u_cull.hiz_dims.xy);
+    float max_dim = max(rect_px.x, rect_px.y);
+    float mip = clamp(ceil(log2(max(max_dim, 1.0))), 0.0, float(u_cull.hiz_dims.z));
 
-    return (min_hiz > 0.0001) && (max_ndc_z < min_hiz - 0.002);
+    // Conservative 4-corner Reversed-Z min-Z lookup (far=0.0, near=1.0).
+    float d00 = textureLod(u_hiz_pyramid, vec2(uv_min.x, uv_min.y), mip).r;
+    float d10 = textureLod(u_hiz_pyramid, vec2(uv_max.x, uv_min.y), mip).r;
+    float d01 = textureLod(u_hiz_pyramid, vec2(uv_min.x, uv_max.y), mip).r;
+    float d11 = textureLod(u_hiz_pyramid, vec2(uv_max.x, uv_max.y), mip).r;
+    float min_hiz = min(min(d00, d10), min(d01, d11));
+
+    return (min_hiz > 0.0001) && (max_rev_z < min_hiz - 0.0025);
 }
 
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= pc.instance_count) {
-        return;
-    }
-
-    InstanceDataGpu inst = instances[idx];
-    vec3 center = inst.bounds_center_radius.xyz;
-    float radius = max(inst.bounds_center_radius.w, 0.01);
-
-    if (!frustum_sphere_visible(center, radius)) {
-        return;
-    }
-
-    if (pc.enable_hiz != 0u && pc.hiz_width > 0u && pc.hiz_height > 0u) {
-        if (hiz_sphere_occluded(center, radius)) {
-            return;
-        }
-    }
-
-    uint dst = atomicAdd(visible_count, 1u);
+void write_cmd(uint dst, uint idx, InstanceDataGpu inst) {
     DrawIndexedIndirectCmd cmd;
     cmd.index_count = inst.draw_cmd_template.x;
     cmd.instance_count = 1u;
@@ -126,4 +127,53 @@ void main() {
     cmd.vertex_offset = floatBitsToInt(uintBitsToFloat(inst.draw_cmd_template.z));
     cmd.first_instance = idx;
     indirect_cmds[dst] = cmd;
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint bucket = min(pc.bucket_and_pass & 0xFFFFu, 5u);
+    uint pass_mode = (pc.bucket_and_pass >> 16u) & 1u;
+
+    if (pass_mode == 0u) {
+        if (tid >= pc.instance_count) {
+            return;
+        }
+        uint idx = pc.base_instance + tid;
+        InstanceDataGpu inst = instances[idx];
+        vec3 center = inst.bounds_center_radius.xyz;
+        float radius = max(inst.bounds_center_radius.w, 0.05);
+
+        if (!frustum_sphere_visible(center, radius)) {
+            return;
+        }
+        if (is_hiz_occluded(center, radius, u_cull.prev_view_proj)) {
+            uint rej_slot = atomicAdd(rejected_count, 1u);
+            if (rej_slot < 2048u) {
+                rejected_indices[rej_slot] = idx;
+            }
+            atomicAdd(culled_count, 1u);
+            return;
+        }
+        uint slot = atomicAdd(bucket_visible[bucket], 1u);
+        atomicAdd(total_visible, 1u);
+        write_cmd(pc.cmd_offset + slot, idx, inst);
+    } else {
+        uint total_rej = min(rejected_count, pc.instance_count);
+        if (tid >= total_rej) {
+            return;
+        }
+        uint idx = rejected_indices[tid];
+        InstanceDataGpu inst = instances[idx];
+        uint inst_bucket = min(inst.mesh_material_skin.z, 5u);
+        if (inst_bucket != bucket) {
+            return;
+        }
+        vec3 center = inst.bounds_center_radius.xyz;
+        float radius = max(inst.bounds_center_radius.w, 0.05);
+        if (!is_hiz_occluded(center, radius, u_cull.curr_view_proj)) {
+            uint slot = atomicAdd(bucket_pass2_visible[bucket], 1u);
+            atomicAdd(pass2_recovered, 1u);
+            write_cmd(pc.cmd_offset + slot, idx, inst);
+        }
+    }
 }

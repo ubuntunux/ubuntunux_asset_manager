@@ -1,0 +1,111 @@
+#version 450
+
+// 3D Clustered Light Culling (`16 x 9 x 24` = 3,456 clusters, max 64 lights/cluster).
+// Transforms up to 256 camera-relative dynamic point/spot lights into view space and
+// tests sphere intersection against exponential-Z cluster AABBs.
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+const uint CLUSTER_X = 16u;
+const uint CLUSTER_Y = 9u;
+const uint CLUSTER_Z = 24u;
+const uint MAX_LIGHTS_PER_CLUSTER = 64u;
+
+struct LightDataGpu {
+    vec4 position_radius; // xyz = camera-relative position, w = radius
+    vec4 color_intensity; // rgb = linear color, w = intensity
+    vec4 dir_type;        // xyz = spot dir, w = type (0=point, 1=spot)
+};
+
+layout(set = 0, binding = 0) uniform ClusterUniform {
+    mat4 view_cam_rel;
+    mat4 inv_proj;
+    vec4 screen_z_cfg; // x=width, y=height, z=near, w=far
+    uvec4 counts;      // x=light_count, y=pad, z=pad, w=pad
+} u_clu;
+
+layout(set = 0, binding = 1, std430) readonly buffer LightBuf {
+    LightDataGpu lights[];
+} b_lights;
+
+layout(set = 0, binding = 2, std430) writeonly buffer ClusterCounts {
+    uint cluster_counts[];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer ClusterIndices {
+    uint cluster_indices[];
+};
+
+vec3 screen_to_view(vec2 uv, float z_ndc) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, z_ndc, 1.0);
+    vec4 vp = u_clu.inv_proj * clip;
+    return vp.xyz / max(abs(vp.w), 1e-5);
+}
+
+bool sphere_aabb_overlap(vec3 center, float radius, vec3 bmin, vec3 bmax) {
+    vec3 closest = clamp(center, bmin, bmax);
+    vec3 d = center - closest;
+    return dot(d, d) <= radius * radius;
+}
+
+void main() {
+    uvec3 cid = gl_GlobalInvocationID;
+    if (cid.x >= CLUSTER_X || cid.y >= CLUSTER_Y || cid.z >= CLUSTER_Z) {
+        return;
+    }
+
+    uint c_idx = cid.x + cid.y * CLUSTER_X + cid.z * (CLUSTER_X * CLUSTER_Y);
+    vec2 uv0 = vec2(cid.xy) / vec2(CLUSTER_X, CLUSTER_Y);
+    vec2 uv1 = vec2(cid.xy + uvec2(1u)) / vec2(CLUSTER_X, CLUSTER_Y);
+
+    float near_p = max(u_clu.screen_z_cfg.z, 0.05);
+    float far_p = max(u_clu.screen_z_cfg.w, near_p + 10.0);
+    float z_near_slice = near_p * pow(far_p / near_p, float(cid.z) / float(CLUSTER_Z));
+    float z_far_slice = near_p * pow(far_p / near_p, float(cid.z + 1u) / float(CLUSTER_Z));
+
+    // Reconstruct ray directions from LH projection (near clip z=1.0 in Reversed-Z).
+    vec3 p00 = screen_to_view(uv0, 1.0);
+    vec3 p11 = screen_to_view(uv1, 1.0);
+    vec3 p10 = screen_to_view(vec2(uv1.x, uv0.y), 1.0);
+    vec3 p01 = screen_to_view(vec2(uv0.x, uv1.y), 1.0);
+
+    vec3 d00 = p00 / max(abs(p00.z), 1e-4);
+    vec3 d11 = p11 / max(abs(p11.z), 1e-4);
+    vec3 d10 = p10 / max(abs(p10.z), 1e-4);
+    vec3 d01 = p01 / max(abs(p01.z), 1e-4);
+
+    vec3 n00 = d00 * z_near_slice;
+    vec3 n11 = d11 * z_near_slice;
+    vec3 n10 = d10 * z_near_slice;
+    vec3 n01 = d01 * z_near_slice;
+    vec3 f00 = d00 * z_far_slice;
+    vec3 f11 = d11 * z_far_slice;
+    vec3 f10 = d10 * z_far_slice;
+    vec3 f01 = d01 * z_far_slice;
+
+    vec3 bmin = min(min(min(n00, n11), min(n10, n01)), min(min(f00, f11), min(f10, f01)));
+    vec3 bmax = max(max(max(n00, n11), max(n10, n01)), max(max(f00, f11), max(f10, f01)));
+    // Account for LH (+Z forward) vs RH (-Z forward) view space signs cleanly.
+    bmin.z = min(bmin.z, -z_far_slice);
+    bmax.z = max(bmax.z, z_far_slice);
+
+    uint l_count = u_clu.counts.x;
+    uint out_count = 0u;
+    uint base_off = c_idx * MAX_LIGHTS_PER_CLUSTER;
+
+    for (uint i = 0u; i < l_count; ++i) {
+        LightDataGpu ld = b_lights.lights[i];
+        vec3 lv = (u_clu.view_cam_rel * vec4(ld.position_radius.xyz, 1.0)).xyz;
+        float rad = max(ld.position_radius.w, 0.05);
+        // Test against positive-Z LH view-space slice (using absolute Z distance bounds).
+        vec3 test_min = vec3(bmin.x, bmin.y, z_near_slice);
+        vec3 test_max = vec3(bmax.x, bmax.y, z_far_slice);
+        vec3 lv_lh = vec3(lv.x, lv.y, abs(lv.z));
+        if (sphere_aabb_overlap(lv_lh, rad, test_min, test_max)) {
+            if (out_count < MAX_LIGHTS_PER_CLUSTER) {
+                cluster_indices[base_off + out_count] = i;
+                out_count += 1u;
+            }
+        }
+    }
+    cluster_counts[c_idx] = out_count;
+}

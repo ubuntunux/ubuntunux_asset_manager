@@ -255,4 +255,12 @@ void main() {
             report.diagnostics
         );
     }
+
+    #[test]
+    fn ultra_renderer_shader_suite_compiles_and_reflects() {
+        let _ = compile_ultra_renderer_extras(&repo_shaders_dir())
+            .expect("all Ultra Slang & GLSL shaders must compile and reflect");
+        let _ = compile_full_graphics_extras(&repo_shaders_dir())
+            .expect("deferred_lighting_hdr & atmo_deferred_composite must compile");
+    }
 }

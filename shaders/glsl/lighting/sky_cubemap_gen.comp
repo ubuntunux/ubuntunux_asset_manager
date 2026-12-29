@@ -1,0 +1,73 @@
+#version 450
+
+// Dynamic Atmosphere Sky Cubemap Probe generator (`64x64x6` RGBA16F).
+// Renders Bruneton sky + multi-scattering tint into the IBL environment cube so
+// specular reflections and diffuse irradiance dynamically follow Time-Of-Day.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform SkyCubePc {
+    vec4 sun_dir_intensity;   // xyz=toward sun, w=intensity
+    vec4 moon_dir_intensity;  // xyz=toward moon, w=intensity
+} pc; // 32B
+
+layout(set = 0, binding = 0) uniform sampler2D u_transmittance_lut;
+layout(set = 0, binding = 1) uniform sampler2D u_irradiance_lut;
+layout(set = 0, binding = 2) uniform sampler3D u_scattering_lut;
+layout(set = 0, binding = 3) uniform sampler2D u_multiscatter_lut;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2DArray u_env_cube;
+
+vec3 face_uv_to_dir(uint face, vec2 uv) {
+    // Matches CubeImage::upload_procedural_sky orientation (Vulkan cubemap convention).
+    if (face == 0u) return normalize(vec3(1.0, -uv.y, -uv.x));
+    if (face == 1u) return normalize(vec3(-1.0, -uv.y, uv.x));
+    if (face == 2u) return normalize(vec3(uv.x, 1.0, uv.y));
+    if (face == 3u) return normalize(vec3(uv.x, -1.0, -uv.y));
+    if (face == 4u) return normalize(vec3(uv.x, -uv.y, 1.0));
+    return normalize(vec3(-uv.x, -uv.y, -1.0));
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    ivec3 sz = imageSize(u_env_cube);
+    if (gid.x >= sz.x || gid.y >= sz.y || gid.z >= 6) {
+        return;
+    }
+
+    vec2 uv = ((vec2(gid.xy) + 0.5) / vec2(sz.xy)) * 2.0 - 1.0;
+    vec3 dir = face_uv_to_dir(uint(gid.z), uv);
+    vec3 sun_d = normalize(pc.sun_dir_intensity.xyz);
+    vec3 moon_d = normalize(pc.moon_dir_intensity.xyz);
+
+    float mu_v = clamp(dir.y, -1.0, 1.0);
+    float mu_s = clamp(sun_d.y, -1.0, 1.0);
+
+    vec4 sc = texture(u_scattering_lut, vec3(mu_v * 0.5 + 0.5, mu_s * 0.5 + 0.5, 0.08));
+    vec3 t_sun = texture(u_transmittance_lut, vec2(mu_s * 0.5 + 0.5, 0.08)).rgb;
+    vec3 irr = texture(u_irradiance_lut, vec2(mu_s * 0.5 + 0.5, 0.08)).rgb;
+    vec3 ms = texture(u_multiscatter_lut, vec2(mu_s * 0.5 + 0.5, clamp(mu_v * 0.5 + 0.5, 0.02, 0.98))).rgb;
+
+    float day_f = smoothstep(-0.14, 0.25, mu_s);
+    float twi_f = exp(-pow((mu_s - 0.04) / 0.14, 2.0));
+    float hor_f = pow(1.0 - abs(mu_v), 3.0);
+
+    vec3 day_col = mix(vec3(0.32, 0.62, 0.98), vec3(0.06, 0.24, 0.85), clamp(mu_v * 1.4, 0.0, 1.0));
+    vec3 twi_col = mix(vec3(1.25, 0.30, 0.10), vec3(0.18, 0.09, 0.38), clamp(mu_v * 1.5, 0.0, 1.0));
+    vec3 night_col = mix(vec3(0.022, 0.036, 0.088), vec3(0.006, 0.012, 0.032), clamp(mu_v * 1.6, 0.0, 1.0));
+
+    vec3 sky = mix(night_col, day_col, day_f);
+    sky = mix(sky, twi_col, twi_f * (0.65 + 0.35 * hor_f));
+    sky += sc.rgb * 0.85 + ms * 0.42 + irr * 0.08 * hor_f;
+
+    float cos_sun = max(dot(dir, sun_d), 0.0);
+    sky += t_sun * pow(cos_sun, 32.0) * 1.4 * pc.sun_dir_intensity.w * smoothstep(-0.08, 0.08, mu_s);
+    float cos_moon = max(dot(dir, moon_d), 0.0);
+    sky += vec3(0.65, 0.78, 1.0) * pow(cos_moon, 48.0) * 0.45 * pc.moon_dir_intensity.w * (1.0 - day_f);
+
+    if (mu_v < 0.0) {
+        // Warm bounced ground hemisphere so metallic spheres look grounded.
+        vec3 ground = mix(vec3(0.05, 0.055, 0.07), vec3(0.24, 0.21, 0.16), day_f);
+        sky = mix(sky * 0.6, ground, smoothstep(0.0, -0.35, mu_v));
+    }
+
+    imageStore(u_env_cube, gid, vec4(clamp(sky, vec3(0.0), vec3(16.0)), 1.0));
+}

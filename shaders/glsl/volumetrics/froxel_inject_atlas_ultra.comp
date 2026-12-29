@@ -1,0 +1,132 @@
+#version 450
+
+// 3D Froxel Volumetric Fog — Ultra Inject Pass with CSM Sun Shafts, DPSM Local Shadows,
+// and Temporal Reprojection History.
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+struct FogLightGpu {
+    vec4 position_radius; // xyz=cam-rel pos, w=radius
+    vec4 color_intensity; // rgb=color, w=intensity
+};
+
+layout(set = 0, binding = 0) uniform FroxelUltraUbo {
+    mat4 inv_view_proj_cam_rel;  // 64
+    mat4 prev_view_proj_cam_rel; // 64
+    mat4 csm_vp[4];              // 256
+    vec4 csm_splits_m;           // 16
+    vec4 dpsm_pos_rad[4];        // 64
+    vec4 sun_dir_density;        // 16: xyz=toward sun, w=global density
+    vec4 sun_color_g;            // 16: rgb=color, w=anisotropy g
+    vec4 moon_dir_temporal;      // 16: xyz=toward moon, w=temporal alpha
+    vec4 fog_params;             // 16: x=height_falloff, y=far_m, z=time_sec, w=fog_enabled
+    uvec4 counts;                // 16: x=light_count, y=csm_cascades, z=dpsm_count, w=has_history
+} u_fog; // 544B
+
+layout(set = 0, binding = 1, std430) readonly buffer FogLights {
+    FogLightGpu lights[];
+} b_lights;
+
+layout(set = 0, binding = 2) uniform sampler2D u_csm_atlas;
+layout(set = 0, binding = 3) uniform sampler2D u_dpsm_atlas;
+layout(set = 0, binding = 4) uniform sampler3D u_froxel_history;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image3D u_froxel_raw;
+
+float hg_phase(float cos_t, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (12.5663706 * pow(max(1.0 + g2 - 2.0 * g * cos_t, 1e-4), 1.5));
+}
+
+float fog_csm_vis(vec3 wp_cr, float dist_m) {
+    uint num_c = min(u_fog.counts.y, 4u);
+    if (num_c == 0u) return 1.0;
+    uint ci = 0u;
+    if (num_c > 1u && dist_m > u_fog.csm_splits_m.x) ci = 1u;
+    if (num_c > 2u && dist_m > u_fog.csm_splits_m.y) ci = 2u;
+    if (num_c > 3u && dist_m > u_fog.csm_splits_m.z) ci = 3u;
+    vec4 clip = u_fog.csm_vp[ci] * vec4(wp_cr, 1.0);
+    vec3 ndc = clip.xyz / max(abs(clip.w), 1e-5);
+    vec2 luv = ndc.xy * 0.5 + 0.5;
+    if (luv.x < 0.01 || luv.x > 0.99 || luv.y < 0.01 || luv.y > 0.99 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    vec2 off = vec2(float(ci & 1u), float(ci >> 1u)) * 0.5;
+    float sd = texture(u_csm_atlas, off + luv * 0.5).r;
+    return (ndc.z + 0.004 >= sd) ? 1.0 : 0.08;
+}
+
+float fog_dpsm_vis(uint li, vec3 wp_cr) {
+    if (li >= min(u_fog.counts.z, 4u)) return 1.0;
+    vec4 pr = u_fog.dpsm_pos_rad[li];
+    vec3 L = wp_cr - pr.xyz;
+    float len = length(L);
+    float rad = max(pr.w, 0.1);
+    if (len >= rad) return 1.0;
+    bool back = L.z < 0.0;
+    if (back) L.z = -L.z;
+    vec3 d = L / max(len, 1e-5);
+    vec2 p_uv = (d.xy / max(d.z + 1.0, 0.05)) * 0.5 + 0.5;
+    vec2 off = vec2(float(li) * 0.25, back ? 0.5 : 0.0);
+    float sd = texture(u_dpsm_atlas, off + p_uv * vec2(0.25, 0.5)).r;
+    float cur_rev = (1.0 - clamp(len / rad, 0.0, 1.0)) + 0.03;
+    return (cur_rev >= sd) ? 1.0 : 0.12;
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    ivec3 sz = imageSize(u_froxel_raw);
+    if (gid.x >= sz.x || gid.y >= sz.y || gid.z >= sz.z) {
+        return;
+    }
+    if (u_fog.fog_params.w < 0.5) {
+        imageStore(u_froxel_raw, gid, vec4(0.0));
+        return;
+    }
+
+    vec3 uvw = (vec3(gid) + 0.5) / vec3(sz);
+    float far_m = max(u_fog.fog_params.y, 20.0);
+    float dist_m = (uvw.z * uvw.z) * far_m;
+    vec4 far_clip = vec4(uvw.xy * 2.0 - 1.0, 0.02, 1.0);
+    vec4 far_w = u_fog.inv_view_proj_cam_rel * far_clip;
+    vec3 ray = normalize(far_w.xyz / max(abs(far_w.w), 1e-5));
+    vec3 wp_cr = ray * dist_m;
+
+    float h_atten = exp(-max(uvw.y * 1.45 - 0.10, 0.0) * max(u_fog.fog_params.x, 0.5));
+    float mist = 0.78 + 0.22 * sin(wp_cr.x * 0.15 + u_fog.fog_params.z * 0.6) * cos(wp_cr.z * 0.13);
+    float density = u_fog.sun_dir_density.w * h_atten * mist;
+
+    float g = clamp(u_fog.sun_color_g.w, -0.85, 0.85);
+    float sun_p = hg_phase(dot(ray, normalize(u_fog.sun_dir_density.xyz)), g);
+    float moon_p = hg_phase(dot(ray, normalize(u_fog.moon_dir_temporal.xyz)), g * 0.5);
+    float sun_up = smoothstep(-0.15, 0.25, u_fog.sun_dir_density.y);
+    float sun_vis = fog_csm_vis(wp_cr, dist_m);
+
+    vec3 scatter = u_fog.sun_color_g.rgb * (0.18 + sun_p * 3.0) * (0.15 + 0.85 * sun_up) * sun_vis
+                 + vec3(0.22, 0.34, 0.60) * (0.12 + moon_p * 1.2) * (1.0 - sun_up * 0.6);
+
+    for (uint i = 0u; i < u_fog.counts.x; ++i) {
+        FogLightGpu ld = b_lights.lights[i];
+        vec3 delta = ld.position_radius.xyz - wp_cr;
+        float d2 = dot(delta, delta);
+        float r = max(ld.position_radius.w, 0.5);
+        if (d2 < r * r) {
+            float att = clamp(1.0 - sqrt(d2) / r, 0.0, 1.0);
+            float vis = fog_dpsm_vis(i, wp_cr);
+            scatter += ld.color_intensity.rgb * ld.color_intensity.w * att * att * 0.52 * vis;
+        }
+    }
+
+    vec4 curr = vec4(scatter * density, density);
+    if (u_fog.counts.w != 0u) {
+        vec4 prev_clip = u_fog.prev_view_proj_cam_rel * vec4(wp_cr, 1.0);
+        if (prev_clip.w > 1e-4) {
+            vec2 p_uv = (prev_clip.xy / prev_clip.w) * 0.5 + 0.5;
+            if (p_uv.x >= 0.0 && p_uv.x <= 1.0 && p_uv.y >= 0.0 && p_uv.y <= 1.0) {
+                vec4 hist = texture(u_froxel_history, vec3(p_uv, uvw.z));
+                float a = clamp(u_fog.moon_dir_temporal.w, 0.05, 1.0);
+                curr = mix(hist, curr, a);
+            }
+        }
+    }
+    imageStore(u_froxel_raw, gid, curr);
+}

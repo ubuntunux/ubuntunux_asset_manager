@@ -1,0 +1,67 @@
+#version 450
+
+// True 256-Point Radix-2 Stockham 1D IFFT (Packed 2 Complex Channels per vec4).
+// Uses `local_size_x = 128` (2 elements/thread) and 8 KB workgroup shared memory.
+// Dispatch: Horizontal (`axis = 0`): (1, 256, 1); Vertical (`axis = 1`): (256, 1, 1).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform FftPc {
+    uint axis; // 0 = horizontal (X), 1 = vertical (Y)
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D u_in;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_out;
+
+const uint N = 256u;
+const uint LOG_N = 8u;
+const float TWO_PI = 6.28318530718;
+
+shared vec4 s_buf[2][256];
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint line = (pc.axis == 0u) ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+
+    ivec2 c0 = (pc.axis == 0u) ? ivec2(int(tid), int(line)) : ivec2(int(line), int(tid));
+    ivec2 c1 = (pc.axis == 0u) ? ivec2(int(tid + 128u), int(line)) : ivec2(int(line), int(tid + 128u));
+
+    s_buf[0][tid] = texelFetch(u_in, c0, 0);
+    s_buf[0][tid + 128u] = texelFetch(u_in, c1, 0);
+    barrier();
+
+    uint src = 0u;
+    for (uint s = 0u; s < LOG_N; ++s) {
+        uint dst = 1u - src;
+        uint half_m = 1u << s;
+        uint m = half_m << 1u;
+
+        // Each thread computes one butterfly pair for Stockham autosort IFFT.
+        uint k = tid & (half_m - 1u);
+        uint group = tid >> s;
+        uint i0 = group * half_m + k;
+        uint i1 = i0 + (N >> 1u);
+        uint o0 = group * m + k;
+        uint o1 = o0 + half_m;
+
+        float angle = TWO_PI * float(k) / float(m); // +sign for inverse FFT
+        vec2 w = vec2(cos(angle), sin(angle));
+
+        vec4 a = s_buf[src][i0];
+        vec4 b = s_buf[src][i1];
+        vec4 tb = vec4(cmul(w, b.xy), cmul(w, b.zw));
+        s_buf[dst][o0] = a + tb;
+        s_buf[dst][o1] = a - tb;
+        barrier();
+        src = dst;
+    }
+
+    imageStore(u_out, c0, s_buf[src][tid]);
+    imageStore(u_out, c1, s_buf[src][tid + 128u]);
+}

@@ -1,0 +1,22 @@
+#version 450
+
+// 2x2 Box Downsample for building `prev_scene_hdr` mip chain (used by temporal SSR & SSGI).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform MipPc {
+    uint dst_w;
+    uint dst_h;
+    uint pad0;
+    uint pad1;
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_dst;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(pc.dst_w) || gid.y >= int(pc.dst_h)) return;
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.dst_w), float(pc.dst_h));
+    vec4 avg = texture(u_src, uv);
+    imageStore(u_dst, gid, clamp(avg, vec4(0.0), vec4(32.0)));
+}
