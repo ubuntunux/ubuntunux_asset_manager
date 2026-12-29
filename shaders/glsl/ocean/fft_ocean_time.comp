@@ -1,0 +1,59 @@
+#version 450
+
+// True 2D FFT Ocean — Time-Evolved Frequency Domain Spectrum H(k,t), Dx, Dz, Sx, Sz, Jdiv.
+// Exact capillary-gravity dispersion matching StoneAge `render_fft_init.frag`:
+//   omega(k) = sqrt(9.81 * |k| * (1 + |k|^2 / 370^2))
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform OceanTimePc {
+    uint grid_size;
+    float patch_size_m;
+    float time_sec;
+    float choppiness;
+} pc; // 16B
+
+layout(set = 0, binding = 0) uniform sampler2D u_h0;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_spec_h_dx;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_spec_dz_sx;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D u_spec_sz_j;
+
+const float PI = 3.14159265359;
+
+vec2 cmul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int n = int(pc.grid_size);
+    if (gid.x >= n || gid.y >= n) {
+        return;
+    }
+
+    vec4 h0_data = texelFetch(u_h0, gid, 0);
+    vec2 h0 = h0_data.xy;
+    vec2 h0_conj = h0_data.zw;
+
+    float half_n = float(n) * 0.5;
+    vec2 k = (2.0 * PI * vec2(float(gid.x) - half_n, float(gid.y) - half_n)) / max(pc.patch_size_m, 8.0);
+    float klen = length(k);
+    float omega = sqrt(9.81 * klen * (1.0 + (klen * klen) / (370.0 * 370.0)));
+    float cos_w = cos(omega * pc.time_sec);
+    float sin_w = sin(omega * pc.time_sec);
+
+    vec2 h_kt = cmul(h0, vec2(cos_w, sin_w)) + cmul(h0_conj, vec2(cos_w, -sin_w));
+    vec2 ih_kt = vec2(-h_kt.y, h_kt.x);
+
+    float inv_k = (klen > 1e-5) ? (1.0 / klen) : 0.0;
+    vec2 dx_kt = vec2(h_kt.y, -h_kt.x) * (k.x * inv_k);
+    vec2 dz_kt = vec2(h_kt.y, -h_kt.x) * (k.y * inv_k);
+    vec2 sx_kt = ih_kt * k.x;
+    vec2 sz_kt = ih_kt * k.y;
+    // Divergence term for Jacobian wave-crest folding: (dDx/dx + dDz/dz) in frequency domain.
+    float j_div = klen * pc.choppiness;
+    vec2 j_kt = h_kt * j_div;
+
+    imageStore(u_spec_h_dx, gid, vec4(h_kt, dx_kt));
+    imageStore(u_spec_dz_sx, gid, vec4(dz_kt, sx_kt));
+    imageStore(u_spec_sz_j, gid, vec4(sz_kt, j_kt));
+}

@@ -40,13 +40,14 @@ vec3 agx_punchy(vec3 x) {
         dot(v, vec3(0.0423, 0.8785, 0.0792)),
         dot(v, vec3(0.0423, 0.0784, 0.8793))
     );
-    v = clamp((log2(max(v, vec3(1e-5))) + 12.47393) / 16.5, 0.0, 1.0);
+    v = clamp((log2(max(v, vec3(1e-5))) + 11.2) / 14.8, 0.0, 1.0);
     // Punchy S-curve polynomial.
     v = v * v * (3.0 - 2.0 * v);
-    v = pow(clamp(v, 0.0, 1.0), vec3(1.25));
-    // Gentle outset saturation boost.
+    v = pow(clamp(v, 0.0, 1.0), vec3(1.38));
+    // Gentle outset saturation boost, then convert display curve -> linear so line 79 encodes sRGB once.
     float lum = dot(v, vec3(0.2126, 0.7152, 0.0722));
-    return clamp(mix(vec3(lum), v, 1.18), 0.0, 1.0);
+    vec3 out_d = clamp(mix(vec3(lum), v, 1.28), 0.0, 1.0);
+    return pow(out_d, vec3(2.2));
 }
 
 void main() {

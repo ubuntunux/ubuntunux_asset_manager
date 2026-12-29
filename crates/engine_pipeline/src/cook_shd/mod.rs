@@ -3,6 +3,7 @@ mod export;
 mod reflect;
 mod suite;
 mod suite_fx;
+mod suite_ultra;
 mod toolchain;
 
 pub use compiler::{
@@ -30,6 +31,7 @@ pub use suite_fx::{
     Phase9bCoreBinaries, Phase9bShaderSuiteReport, compile_full_graphics_extras,
     compile_phase9b_core_binaries, compile_phase9b_shader_suite,
 };
+pub use suite_ultra::{UltraRendererExtras, compile_ultra_renderer_extras};
 pub use toolchain::{PINNED_SLANG_VERSION, ShaderToolchainStatus, probe_shader_toolchain};
 
 use core_schema::Diagnostic;
