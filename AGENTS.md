@@ -4,6 +4,22 @@
 
 ---
 
+## 0. 공용 서브모듈 동기화 & 비파괴 변경 게이트 (Shared Submodule Sync Gate)
+
+`GoldenHammer`와 `dino-lancer-v`가 동일한 `ubuntunux_asset_manager`를 공유하므로, 셰이더/스키마/도구 충돌을 원천 차단하기 위해 아래 3단계를 반드시 준수합니다.
+
+1. **착수 전 동기화 확인 (Pre-Work Sync Gate):**
+   - 이 저장소를 수정하거나 신규 셰이더·스키마를 추가하기 전에 호스트 게임 루트에서 `python3 scripts/audit_submodule_sync.py --fetch --strict` (또는 `git fetch origin`으로 `HEAD..origin/main` 확인 + 형제 프로젝트 체크아웃 `HEAD`/`status --short` 확인)를 실행합니다.
+   - `origin/main`보다 뒤처져 있거나 형제 프로젝트에 미푸시/미커밋 변경이 있으면 **즉시 작업을 멈추고 먼저 동기화(`git pull --ff-only` 또는 형제 커밋·푸시)한 뒤 착수**합니다.
+2. **공용 셰이더 · 계약 Additive-Only:**
+   - 기존 공용 셰이더의 디스크립터 바인딩·Push Constant·출력 포맷을 다른 엔진과 깨지게 덮어쓰지 않습니다.
+   - 기존 계약을 그대로 재사용하되, 엔진 구조 차이로 레이아웃이 불가피하게 다를 때만 기존 파일을 보존하고 **구분된 신규 파일명으로 Additive-Only 추가**합니다(예: `*_compact_*.comp`, `*_atlas_*.comp`).
+3. **상향(Bottom-Up) 반영 순서 & 교차 검증:**
+   - 수정 후 본 저장소 자체 게이트(`cargo test --workspace` 및 관련 셰이더 쿠킹)를 통과시킵니다.
+   - 커밋·푸시 및 포인터 갱신 순서는 항상 **`ubuntunux_asset_manager` → 엔진(`ubuntunux-engine` / `ubuntunux-engine-hs`) → 게임(`GoldenHammer` / `dino-lancer-v`)** 순으로 진행합니다.
+
+---
+
 ## 1. 핵심 불변식
 
 1. **런타임/렌더러 의존성 0%:** 본 워크스페이스(`core_ids`, `core_math`, `core_schema`, `engine_pipeline`, `forge_cli`)에는 `ash`, `winit`, `rapier3d`, `hecs`, `slotmap`, `gpu-allocator`, `swash`, `rustls` 등 런타임/렌더러/물리/윈도우 크레이트를 절대 추가하지 않습니다.
