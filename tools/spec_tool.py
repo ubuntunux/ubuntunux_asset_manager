@@ -1,0 +1,2678 @@
+#!/usr/bin/env python3
+"""Outliner-style compilable Haskell Super Header (`spec_headers/*.hs`) tool.
+
+Subcommands:
+  check          Verify <= 200 LOC, Simple Algebraic Subset, purity, @target paths,
+                 and zero-warning `ghc --make -fno-code` compilation (no .hi/.o leaks).
+  build          Compile & link spec_headers/*.hs into a native binary via `ghc --make`
+                 (no .hi/.o leaks unless --out is specified).
+  run            Evaluate Outline.specExamples or a 1-line pure Haskell expression
+                 with [EVAL] / [LEAF] output.
+  outline        Display hierarchical [EXPANDED] / [LEAF: "..."] function trees
+                 (--verbose traces real source call stacks to [TERMINAL]).
+  diff           Parse git diff + untracked spec_headers/*.hs into structured Intent Delta
+                 (TYPE_*, FN_DRILLED_DOWN, FN_COLLAPSED, FN_MODIFIED, affected @target).
+  check-anchors  Check `-- @anchor: <path> :: sym1, sym2` drift against source files.
+  extract        Bootstrap SpecPrelude.hs, <= 190 LOC <Module>Spec.hs, and Outline.hs
+                 directly from Rust (.rs) or Haskell (.hs) sources even when empty
+                 (--verbose also writes OUTLINE_VERBOSE.txt with full call stacks).
+  --self-test    Run synthetic end-to-end self-tests in a temporary directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass, field
+import difflib
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+DEFAULT_ROOT = pathlib.Path.cwd()
+DEFAULT_SPEC_DIR = "spec_headers"
+MAX_SPEC_LOC = 200
+PRELUDE_NAME = "SpecPrelude.hs"
+ENTRY_MODULE_NAME = "Outline"
+ENTRY_FN_NAME = "main"
+NON_OUTLINE_FNS = {"specExamples"}
+
+GHC_FLAGS = [
+    "--make",
+    "-fno-code",
+    "-Wall",
+    "-Werror",
+    "-Wno-ambiguous-fields",
+    "-XGHC2021",
+    "-XOverloadedRecordDot",
+    "-XDuplicateRecordFields",
+    "-XNoFieldSelectors",
+]
+GHC_BUILD_FLAGS = [f for f in GHC_FLAGS if f != "-fno-code"]
+
+FORBIDDEN_EXTENSIONS = {
+    "TemplateHaskell",
+    "QuasiQuotes",
+    "TypeFamilies",
+    "GADTs",
+    "DataKinds",
+    "PolyKinds",
+    "RankNTypes",
+    "UndecidableInstances",
+    "AllowAmbiguousTypes",
+}
+
+ALLOWED_WNO = {"-Wno-ambiguous-fields"}
+
+IMPURE_IMPORT_RE = re.compile(
+    r"^import\s+(?:qualified\s+)?"
+    r"(?:System\.IO|GHC\.IO\.Unsafe|Data\.IORef|Control\.Concurrent|"
+    r"System\.Environment|System\.Directory|System\.Process|Foreign)\b"
+)
+UNSAFE_PERFORM_IO_RE = re.compile(r"\bunsafePerformIO\b")
+IO_TYPE_RE = re.compile(r"\bIO\b")
+BARE_UNDEFINED_RE = re.compile(r"\bundefined\b(?!\s*::)")
+ERROR_TODO_RE = re.compile(
+    r'\berror\s+"(?:TODO|FIXME|unimplemented|not implemented|stub)\b',
+    re.IGNORECASE,
+)
+LANG_PRAGMA_RE = re.compile(r"\{-#\s*LANGUAGE\b(.*?)#-\}", re.DOTALL | re.IGNORECASE)
+OPTIONS_GHC_RE = re.compile(r"\{-#\s*OPTIONS_GHC\b(.*?)#-\}", re.DOTALL | re.IGNORECASE)
+
+META_DOMAIN_RE = re.compile(r"^--\s*@spec-domain:\s*(.+?)\s*$")
+META_TARGET_RE = re.compile(r"^--\s*@target:\s*(.+?)\s*$")
+META_ANCHOR_RE = re.compile(r"^--\s*@anchor:\s*(.+?)\s*::\s*(.+?)\s*$")
+
+MODULE_RE = re.compile(r"^module\s+([A-Z][A-Za-z0-9_.]*)")
+TYPE_START_RE = re.compile(r"^(data|newtype|type)\s+([A-Z][A-Za-z0-9_']*)")
+TOP_SIG_RE = re.compile(r"^([a-z_][A-Za-z0-9_']*)\s*::(.*)$")
+TOP_DEF_RE = re.compile(r"^([a-z_][A-Za-z0-9_']*)\b")
+IDENT_RE = re.compile(r"\b[a-z_][A-Za-z0-9_']*\b")
+STRING_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+DOT_FIELD_RE = re.compile(r"(?<=[A-Za-z0-9_)\]])\.([a-z_][A-Za-z0-9_']*)")
+
+LEAF_BODY_RE = re.compile(
+    r'^\s*leaf(?:On)?\b(?:\s+.*?)?\s+"((?:\\.|[^"\\])*)"\s*$',
+    re.DOTALL,
+)
+INLINE_LEAF_RE = re.compile(r'\bleaf(?:On)?\b[^"\n]*?"((?:\\.|[^"\\])*)"')
+
+HS_KEYWORDS = {
+    "case",
+    "class",
+    "data",
+    "default",
+    "deriving",
+    "do",
+    "else",
+    "forall",
+    "if",
+    "import",
+    "in",
+    "infix",
+    "infixl",
+    "infixr",
+    "instance",
+    "let",
+    "module",
+    "newtype",
+    "of",
+    "then",
+    "type",
+    "where",
+    "otherwise",
+    "not",
+    "map",
+    "filter",
+    "foldl",
+    "foldr",
+    "maybe",
+    "either",
+    "Just",
+    "Nothing",
+    "True",
+    "False",
+    "leaf",
+    "leafOn",
+    "intent",
+    "invariant",
+}
+
+
+@dataclass
+class AnchorSpec:
+    path: str
+    symbols: List[str]
+
+
+@dataclass
+class DeclSpec:
+    name: str
+    kind: str  # "type" or "fn"
+    signature: str = ""
+    raw_text: str = ""
+    status: str = "EXPANDED"  # "LEAF" or "EXPANDED" (for fn)
+    leaf_intent: str = ""
+    inline_leaves: List[str] = field(default_factory=list)
+    calls: List[str] = field(default_factory=list)
+
+
+@dataclass
+class SpecModule:
+    rel_path: str
+    module_name: str
+    domain: str
+    loc: int
+    targets: List[str]
+    anchors: List[AnchorSpec]
+    types: Dict[str, DeclSpec]
+    functions: Dict[str, DeclSpec]
+    decl_order: List[Tuple[str, str]]  # (kind, name)
+    imports: List[str]
+
+
+def strip_hs_comments_and_strings(text: str, strip_strings: bool = True) -> str:
+    """Strip Haskell line/nested-block comments (blanking pragmas) and optional literals."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if c == "{" and nxt == "-":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif c == "-" and nxt == "}":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        if c == "{" and nxt == "-":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+        if c == "-" and nxt == "-":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if strip_strings and c == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                sc = text[i]
+                if sc == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if text[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if sc == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if sc == "\n" else " ")
+                i += 1
+            continue
+        if strip_strings and c == "'":
+            if i + 2 < n and text[i + 1] != "\\" and text[i + 2] == "'":
+                out.append("   ")
+                i += 3
+                continue
+            if i + 3 < n and text[i + 1] == "\\" and text[i + 3] == "'":
+                out.append("    ")
+                i += 4
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _line_of(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def _strip_record_dot_fields(code: str) -> str:
+    return DOT_FIELD_RE.sub("", code)
+
+
+def _split_top_level_blocks(text: str) -> List[List[str]]:
+    """Group non-empty lines into top-level Haskell declaration blocks."""
+    lines = text.splitlines()
+    blocks: List[List[str]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("--") or stripped.startswith("{-"):
+            i += 1
+            continue
+        if line[0].isspace():
+            i += 1
+            continue
+        block = [line]
+        i += 1
+        while i < n:
+            nxt = lines[i]
+            nxt_s = nxt.strip()
+            if not nxt_s:
+                # Look ahead: stop if next non-blank line begins at column 0.
+                j = i + 1
+                while j < n and not lines[j].strip():
+                    j += 1
+                if j >= n or not lines[j][0].isspace():
+                    break
+                block.append(nxt)
+                i += 1
+                continue
+            if nxt[0].isspace():
+                block.append(nxt)
+                i += 1
+            else:
+                break
+        blocks.append(block)
+    return blocks
+
+
+def _extract_rhs_and_guards(def_text: str) -> str:
+    """Return all expression text inside guard clauses (`| g = ...`) and RHS (`= ...`),
+    skipping the function name and parameter patterns before the first top-level `|` or `=`."""
+    cleaned = strip_hs_comments_and_strings(def_text, strip_strings=True)
+    paren = 0
+    brace = 0
+    bracket = 0
+    # Find the earliest top-level `|` (guard) or `=` (direct definition) excluding `==`, `/=`, `<=`, `>=`, `=>`, `||`.
+    for i, ch in enumerate(cleaned):
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif paren == 0 and brace == 0 and bracket == 0:
+            prev_c = cleaned[i - 1] if i > 0 else " "
+            next_c = cleaned[i + 1] if i + 1 < len(cleaned) else " "
+            if ch == "|" and prev_c != "|" and next_c != "|":
+                return def_text[i + 1 :].strip()
+            if ch == "=" and prev_c not in "=!<>/:" and next_c not in "=>":
+                return def_text[i + 1 :].strip()
+    return ""
+
+
+def _extract_rhs(def_text: str) -> str:
+    """Return RHS expression after top-level `=` (ignoring `==`, `/=`, `<=`, `>=`, `=>`)."""
+    cleaned = strip_hs_comments_and_strings(def_text, strip_strings=True)
+    paren = 0
+    brace = 0
+    bracket = 0
+    for i, ch in enumerate(cleaned):
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "=" and paren == 0 and brace == 0 and bracket == 0:
+            prev_c = cleaned[i - 1] if i > 0 else " "
+            next_c = cleaned[i + 1] if i + 1 < len(cleaned) else " "
+            if prev_c in "=!<>/:" or next_c in "=>":
+                continue
+            return def_text[i + 1 :].strip()
+    return ""
+
+
+def _parse_single_fn_body(fn_name: str, sig: str, def_blocks: List[List[str]]) -> DeclSpec:
+    raw_parts = ([sig] if sig else []) + ["\n".join(b) for b in def_blocks]
+    raw_text = "\n".join(raw_parts).strip()
+
+    status = "EXPANDED"
+    leaf_intent = ""
+    if len(def_blocks) == 1:
+        block_text = "\n".join(def_blocks[0])
+        if "|" not in strip_hs_comments_and_strings(block_text.split("=", 1)[0] if "=" in block_text else ""):
+            rhs = _extract_rhs(block_text)
+            m = LEAF_BODY_RE.match(rhs)
+            if m:
+                status = "LEAF"
+                leaf_intent = m.group(1)
+
+    inline_leaves: List[str] = []
+    if status == "EXPANDED":
+        for b in def_blocks:
+            no_comments = strip_hs_comments_and_strings("\n".join(b), strip_strings=False)
+            for lm in INLINE_LEAF_RE.finditer(no_comments):
+                inline_leaves.append(lm.group(1))
+
+    return DeclSpec(
+        name=fn_name,
+        kind="fn",
+        signature=sig.strip(),
+        raw_text=raw_text,
+        status=status,
+        leaf_intent=leaf_intent,
+        inline_leaves=inline_leaves,
+        calls=[],
+    )
+
+
+def parse_spec_text(rel_path: str, text: str) -> SpecModule:
+    lines = text.splitlines()
+    domain = ""
+    targets: List[str] = []
+    anchors: List[AnchorSpec] = []
+    module_name = pathlib.Path(rel_path).stem
+    imports: List[str] = []
+
+    for line in lines:
+        dm = META_DOMAIN_RE.match(line)
+        if dm:
+            domain = dm.group(1).strip()
+            continue
+        tm = META_TARGET_RE.match(line)
+        if tm:
+            targets.append(tm.group(1).strip())
+            continue
+        am = META_ANCHOR_RE.match(line)
+        if am:
+            syms = [s.strip() for s in am.group(2).split(",") if s.strip()]
+            anchors.append(AnchorSpec(path=am.group(1).strip(), symbols=syms))
+            continue
+        mm = MODULE_RE.match(line)
+        if mm:
+            module_name = mm.group(1)
+            continue
+        im = re.match(r"^import\s+(?:qualified\s+)?([A-Z][A-Za-z0-9_.]*)", line)
+        if im:
+            imports.append(im.group(1))
+
+    blocks = _split_top_level_blocks(text)
+    types: Dict[str, DeclSpec] = {}
+    fn_sigs: Dict[str, str] = {}
+    fn_defs: Dict[str, List[List[str]]] = {}
+    decl_order: List[Tuple[str, str]] = []
+    seen_order: Set[Tuple[str, str]] = set()
+
+    for block in blocks:
+        head = block[0]
+        if head.startswith(("module ", "import ", "infix", "instance ", "class ", "where")):
+            continue
+        tm = TYPE_START_RE.match(head)
+        if tm:
+            tname = tm.group(2)
+            raw = "\n".join(block).strip()
+            types[tname] = DeclSpec(name=tname, kind="type", signature=head.strip(), raw_text=raw, status="TYPE")
+            key = ("type", tname)
+            if key not in seen_order:
+                decl_order.append(key)
+                seen_order.add(key)
+            continue
+        sm = TOP_SIG_RE.match(head)
+        if sm:
+            fname = sm.group(1)
+            fn_sigs[fname] = "\n".join(block).strip()
+            key = ("fn", fname)
+            if key not in seen_order:
+                decl_order.append(key)
+                seen_order.add(key)
+            continue
+        dm = TOP_DEF_RE.match(head)
+        if dm:
+            fname = dm.group(1)
+            if fname in HS_KEYWORDS:
+                continue
+            fn_defs.setdefault(fname, []).append(block)
+            key = ("fn", fname)
+            if key not in seen_order:
+                decl_order.append(key)
+                seen_order.add(key)
+
+    functions: Dict[str, DeclSpec] = {}
+    for kind, name in decl_order:
+        if kind != "fn":
+            continue
+        sig = fn_sigs.get(name, "")
+        defs = fn_defs.get(name, [])
+        if not sig and not defs:
+            continue
+        functions[name] = _parse_single_fn_body(name, sig, defs)
+
+    return SpecModule(
+        rel_path=rel_path.replace("\\", "/"),
+        module_name=module_name,
+        domain=domain,
+        loc=len(lines),
+        targets=targets,
+        anchors=anchors,
+        types=types,
+        functions=functions,
+        decl_order=decl_order,
+        imports=imports,
+    )
+
+
+def populate_call_graph(modules: Sequence[SpecModule]) -> None:
+    """Resolve intra-module and cross-module spec calls in appearance order."""
+    by_name: Dict[str, SpecModule] = {m.module_name: m for m in modules}
+    for mod in modules:
+        known: Set[str] = set(mod.functions.keys())
+        for imp in mod.imports:
+            if imp in by_name and imp != "SpecPrelude":
+                known.update(by_name[imp].functions.keys())
+        for fn in mod.functions.values():
+            if fn.status == "LEAF":
+                fn.calls = []
+                continue
+            def_only = fn.raw_text
+            if fn.signature and def_only.startswith(fn.signature):
+                def_only = def_only[len(fn.signature) :]
+            code = _strip_record_dot_fields(strip_hs_comments_and_strings(def_only, strip_strings=True))
+            # Skip LHS parameter names while preserving guard expressions and RHS bodies.
+            rhs_parts = []
+            for blk in _split_top_level_blocks(code):
+                rhs = _extract_rhs_and_guards("\n".join(blk))
+                rhs_parts.append(rhs if rhs else "\n".join(blk))
+            scan = " ".join(rhs_parts)
+            calls: List[str] = []
+            seen: Set[str] = set()
+            for tok in IDENT_RE.findall(scan):
+                if tok == fn.name or tok in HS_KEYWORDS or tok not in known:
+                    continue
+                if tok not in seen:
+                    calls.append(tok)
+                    seen.add(tok)
+            fn.calls = calls
+
+
+def load_spec_modules(root: pathlib.Path, spec_dir: pathlib.Path) -> List[SpecModule]:
+    files = sorted(spec_dir.glob("*.hs"))
+    mods = [
+        parse_spec_text(str(fp.relative_to(root)), fp.read_text(encoding="utf-8"))
+        for fp in files
+    ]
+    populate_call_graph(mods)
+    return mods
+
+
+def audit_spec_file(root: pathlib.Path, fp: pathlib.Path) -> List[str]:
+    rel = str(fp.relative_to(root)).replace("\\", "/")
+    text = fp.read_text(encoding="utf-8")
+    hits: List[str] = []
+    lines = text.splitlines()
+    is_prelude = fp.name == PRELUDE_NAME
+
+    if len(lines) > MAX_SPEC_LOC:
+        hits.append(f"{rel}:1: exceeds {MAX_SPEC_LOC} LOC outline cap ({len(lines)} LOC)")
+
+    for m in LANG_PRAGMA_RE.finditer(text):
+        ln = _line_of(text, m.start())
+        for ext in re.findall(r"\b[A-Za-z][A-Za-z0-9_]*\b", m.group(1)):
+            if ext in FORBIDDEN_EXTENSIONS:
+                hits.append(f"{rel}:{ln}: forbidden extension `{ext}` (keep Simple Algebraic Subset)")
+
+    for m in OPTIONS_GHC_RE.finditer(text):
+        ln = _line_of(text, m.start())
+        for tok in m.group(1).split():
+            if tok in ("-fdefer-type-errors", "-fdefer-typed-holes"):
+                hits.append(f"{rel}:{ln}: forbidden OPTIONS_GHC `{tok}`")
+            elif tok.startswith("-Wno-") and tok not in ALLOWED_WNO:
+                hits.append(f"{rel}:{ln}: unauthorized warning suppression `{tok}`")
+
+    no_comments = strip_hs_comments_and_strings(text, strip_strings=False)
+    code_only = strip_hs_comments_and_strings(text, strip_strings=True)
+
+    for idx, line in enumerate(code_only.splitlines(), start=1):
+        impure_imp = bool(IMPURE_IMPORT_RE.search(line))
+        if impure_imp:
+            hits.append(f"{rel}:{idx}: impure/FFI import forbidden in {DEFAULT_SPEC_DIR}/: {lines[idx - 1].strip()}")
+        if UNSAFE_PERFORM_IO_RE.search(line):
+            hits.append(f"{rel}:{idx}: unsafePerformIO forbidden in {DEFAULT_SPEC_DIR}/")
+        if not impure_imp and IO_TYPE_RE.search(line):
+            hits.append(f"{rel}:{idx}: IO type forbidden in pure {DEFAULT_SPEC_DIR}/: {lines[idx - 1].strip()}")
+        if BARE_UNDEFINED_RE.search(line):
+            hits.append(f"{rel}:{idx}: bare `undefined` forbidden in {DEFAULT_SPEC_DIR}/ (use `leaf`/`leafOn`)")
+
+    if not is_prelude:
+        for idx, line in enumerate(no_comments.splitlines(), start=1):
+            if ERROR_TODO_RE.search(line):
+                hits.append(f"{rel}:{idx}: use `leaf`/`leafOn` instead of `error \"TODO...\"`")
+
+    mod = parse_spec_text(rel, text)
+    if not is_prelude:
+        if not mod.targets:
+            hits.append(f"{rel}:1: missing required `-- @target: <path>` metadata")
+        for tgt in mod.targets:
+            tgt_path = root / tgt
+            if not tgt_path.is_file():
+                hits.append(f"{rel}:1: @target path does not exist: {tgt}")
+        if mod.module_name == ENTRY_MODULE_NAME and ENTRY_FN_NAME not in mod.functions:
+            hits.append(
+                f"{rel}:1: `{ENTRY_MODULE_NAME}` must declare a pure `{ENTRY_FN_NAME}` entry function"
+            )
+
+    return hits
+
+
+def run_ghc_check(root: pathlib.Path, spec_dir: pathlib.Path, files: Sequence[pathlib.Path]) -> List[str]:
+    ghc = shutil.which("ghc")
+    if not ghc:
+        return ["ghc binary not found in PATH"]
+    if not files:
+        return [f"no .hs files found in {spec_dir}"]
+    hits: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="ubx_spec_ghc_") as tmpdir:
+        cmd = [
+            ghc,
+            *GHC_FLAGS,
+            f"-i{spec_dir}",
+            f"-hidir={tmpdir}",
+            f"-odir={tmpdir}",
+            *[str(fp) for fp in files],
+        ]
+        proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            hits.append(f"ghc -fno-code failed (exit={proc.returncode}):\n{detail}")
+    leaked = sorted(
+        str(p.relative_to(root))
+        for ext in ("*.hi", "*.o")
+        for p in spec_dir.glob(ext)
+    )
+    if leaked:
+        hits.append(f"compiler artifacts leaked into {spec_dir.name}/: {leaked}")
+    return hits
+
+
+def _find_leaked_artifacts(root: pathlib.Path, spec_dir: pathlib.Path) -> List[str]:
+    return sorted(
+        str(p.relative_to(root))
+        for ext in ("*.hi", "*.o")
+        for p in spec_dir.glob(ext)
+    )
+
+
+def _hs_str(text: str) -> str:
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def _compile_and_link_runner(
+    root: pathlib.Path,
+    spec_dir: pathlib.Path,
+    main_src: str,
+    out_bin: Optional[pathlib.Path] = None,
+) -> Tuple[bool, float, int, str]:
+    ghc = shutil.which("ghc")
+    if not ghc:
+        return False, 0.0, 0, "ghc binary not found in PATH"
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="ubx_spec_build_") as tmpdir:
+        tmp_path = pathlib.Path(tmpdir)
+        main_path = tmp_path / "SpecRunnerMain.hs"
+        main_path.write_text(main_src, encoding="utf-8")
+        bin_path = out_bin.resolve() if out_bin is not None else (tmp_path / "spec_runner")
+        if out_bin is not None:
+            bin_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            ghc,
+            *GHC_BUILD_FLAGS,
+            f"-i{spec_dir}",
+            f"-hidir={tmpdir}",
+            f"-odir={tmpdir}",
+            "-main-is",
+            "SpecRunnerMain.specRunnerMain",
+            "-o",
+            str(bin_path),
+            str(main_path),
+        ]
+        proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, check=False)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        detail = (proc.stderr or proc.stdout).strip()
+        leaked = _find_leaked_artifacts(root, spec_dir)
+        if proc.returncode != 0:
+            msg = f"ghc --make failed (exit={proc.returncode}):\n{detail}"
+            if leaked:
+                msg += f"\ncompiler artifacts leaked into {spec_dir.name}/: {leaked}"
+            return False, elapsed_ms, 0, msg
+        bin_size = bin_path.stat().st_size if bin_path.is_file() else 0
+        if leaked:
+            return False, elapsed_ms, bin_size, f"compiler artifacts leaked into {spec_dir.name}/: {leaked}"
+        return True, elapsed_ms, bin_size, detail
+
+
+def _audit_all_specs(root: pathlib.Path, spec_dir: pathlib.Path) -> Tuple[List[pathlib.Path], List[str]]:
+    if not spec_dir.is_dir():
+        return [], [f"missing directory: {spec_dir}"]
+    files = sorted(spec_dir.glob("*.hs"))
+    if not files:
+        return [], [f"no .hs files found in {spec_dir}"]
+    hits: List[str] = []
+    for fp in files:
+        hits.extend(audit_spec_file(root, fp))
+    return files, hits
+
+
+EXTRACT_MAX_LOC = 190
+EXTRACT_PRELUDE_SRC = """{-# LANGUAGE GHC2021 #-}
+{-# LANGUAGE NoFieldSelectors #-}
+{-# LANGUAGE OverloadedRecordDot #-}
+
+-- | Minimal prelude for outliner-style compilable Haskell Super Headers (`spec_headers/*.hs`).
+-- Uses zero external dependencies (`base` only) and keeps specs inside the
+-- Simple Algebraic Subset so they remain portable to Rust, Haskell, or TypeScript.
+module SpecPrelude
+  ( leaf
+  , leafOn
+  , intent
+  , invariant
+  , (|>)
+  )
+where
+
+-- | Collapsed outline node without explicit dependency capture.
+{-# NOINLINE leaf #-}
+leaf :: String -> a
+leaf msg = error ("SPEC_LEAF: " <> msg)
+
+-- | Collapsed outline node that consumes `deps` so `-Wall -Werror` emits zero
+-- unused-match warnings while keeping the node folded for AI implementation.
+{-# NOINLINE leafOn #-}
+leafOn :: deps -> String -> a
+leafOn !_deps msg = error ("SPEC_LEAF: " <> msg)
+
+-- | Lightweight semantic annotation wrapper (zero runtime cost in specs).
+intent :: String -> a -> a
+intent _ x = x
+
+-- | Lightweight invariant annotation wrapper (zero runtime cost in specs).
+invariant :: String -> a -> a
+invariant _ x = x
+
+-- | Left-to-right pipeline operator for top-down outliner readability.
+infixl 1 |>
+(|>) :: a -> (a -> b) -> b
+x |> f = f x
+"""
+
+EXTRACT_HS_RESERVED = {
+    "as", "case", "class", "data", "default", "deriving", "do", "else", "family",
+    "forall", "hiding", "if", "import", "in", "infix", "infixl", "infixr",
+    "instance", "let", "mdo", "module", "newtype", "of", "pattern", "proc",
+    "qualified", "rec", "role", "then", "type", "where",
+}
+
+_EXT_RS_TEST_RE = re.compile(r"^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+_EXT_RS_ATTR_RE = re.compile(r"^\s*#\[")
+_EXT_RS_ENUM_RE = re.compile(r"^pub(?:\([^)]*\))?\s+enum\s+([A-Z][A-Za-z0-9_]*)\b")
+_EXT_RS_STRUCT_RE = re.compile(r"^pub(?:\([^)]*\))?\s+struct\s+([A-Z][A-Za-z0-9_]*)\b")
+_EXT_RS_FN_RE = re.compile(r"^\s*pub(?:\([^)]*\))?\s+(?:async\s+|const\s+|unsafe\s+)?fn\s+([a-z_][A-Za-z0-9_]*)\b")
+_EXT_RS_IMPL_RE = re.compile(r"^impl\b")
+_EXT_HS_TYPE_RE = re.compile(r"^(data|newtype)\s+([A-Z][A-Za-z0-9_']*)\b")
+_EXT_HS_SIG_RE = re.compile(r"^([a-z_][A-Za-z0-9_']*)\s*::(.*)$")
+_EXT_IO_RE = re.compile(r"\bIO\b")
+
+
+@dataclass
+class _ExtType:
+    name: str
+    kind: str  # "enum" | "record" | "opaque"
+    variants: List[str] = field(default_factory=list)
+    fields: List[Tuple[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class _ExtFn:
+    src_name: str
+    hs_name: str
+    summary: str
+
+
+@dataclass
+class _ExtModule:
+    rel_path: str
+    spec_domain: str
+    hs_module: str
+    entry_fn: str
+    types: List[_ExtType]
+    fns: List[_ExtFn]
+    anchors: List[str]
+
+
+def _ext_hs_str(text: str) -> str:
+    clean = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")
+    clean = _EXT_IO_RE.sub("Effect", clean)
+    return f'"{clean[:110]}"'
+
+
+def _ext_brace_delta(line: str) -> int:
+    no_c = line.split("//", 1)[0]
+    cleaned = re.sub(r'"(?:\\.|[^"\\])*"', '""', no_c)
+    return cleaned.count("{") - cleaned.count("}")
+
+
+def _ext_camel(name: str) -> str:
+    parts = [p for p in name.strip("_").split("_") if p]
+    return "item" if not parts else parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
+
+
+def _ext_pascal(name: str) -> str:
+    parts = [p for p in name.strip("_").split("_") if p]
+    return "Item" if not parts else "".join(p[:1].upper() + p[1:] for p in parts)
+
+
+def _ext_snake(name: str) -> str:
+    s1 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    return re.sub(r"[^a-z0-9_]", "_", s1.lower())
+
+
+def _ext_safe_field(raw: str, camel: bool) -> str:
+    cand = _ext_camel(raw) if camel else raw
+    if not cand or not cand[0].islower() or cand in EXTRACT_HS_RESERVED:
+        return f"f_{cand or 'val'}"
+    return cand
+
+
+def _ext_map_rs_type(raw: str, local_types: Set[str]) -> str:
+    t = raw.strip().lstrip("&")
+    t = re.sub(r"^'[a-z_][A-Za-z0-9_]*\s+", "", t)
+    t = re.sub(r"^mut\s+", "", t).strip()
+    if t in ("f32", "f64"):
+        return "Float"
+    if t in ("i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize"):
+        return "Int"
+    if t == "bool":
+        return "Bool"
+    if t in ("String", "str"):
+        return "String"
+    m_opt = re.match(r"^Option<(.+)>$", t)
+    if m_opt:
+        inner = _ext_map_rs_type(m_opt.group(1), local_types)
+        return f"Maybe {inner}" if " " not in inner else f"Maybe ({inner})"
+    m_vec = re.match(r"^Vec<(.+)>$", t)
+    if m_vec:
+        return f"[{_ext_map_rs_type(m_vec.group(1), local_types)}]"
+    m_arr = re.match(r"^\[([^;]+);\s*\d+\]$", t)
+    if m_arr:
+        return f"[{_ext_map_rs_type(m_arr.group(1), local_types)}]"
+    return t if t in local_types else "String"
+
+
+def _ext_map_hs_type(raw: str, local_types: Set[str]) -> str:
+    t = raw.strip().lstrip("!")
+    while t.startswith("(") and t.endswith(")"):
+        t = t[1:-1].strip()
+    if t in ("Int", "Int8", "Int16", "Int32", "Int64", "Integer", "Word", "Word8", "Word16", "Word32", "Word64"):
+        return "Int"
+    if t in ("Float", "Double"):
+        return "Float"
+    if t == "Bool":
+        return "Bool"
+    if t in ("Text", "String", "ByteString", "Char"):
+        return "String"
+    m_maybe = re.match(r"^Maybe\s+(.+)$", t)
+    if m_maybe:
+        inner = _ext_map_hs_type(m_maybe.group(1), local_types)
+        return f"Maybe {inner}" if " " not in inner else f"Maybe ({inner})"
+    m_list = re.match(r"^\[(.+)\]$", t)
+    if m_list:
+        return f"[{_ext_map_hs_type(m_list.group(1), local_types)}]"
+    return t if t in local_types else "String"
+
+
+def _ext_strip_rs_tests(lines: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    i, n = 0, len(lines)
+    while i < n:
+        if _EXT_RS_TEST_RE.match(lines[i]):
+            i += 1
+            while i < n and (_EXT_RS_ATTR_RE.match(lines[i]) or not lines[i].strip()):
+                i += 1
+            depth, seen = 0, False
+            while i < n:
+                no_c = lines[i].split("//", 1)[0]
+                if "{" in no_c:
+                    seen = True
+                depth += _ext_brace_delta(lines[i])
+                i += 1
+                if (seen and depth <= 0) or (not seen and ";" in no_c):
+                    break
+            continue
+        out.append(lines[i])
+        i += 1
+    return out
+
+
+def _ext_collect_rs_braces(lines: Sequence[str], start: int) -> Tuple[List[str], int]:
+    body: List[str] = []
+    i, n, depth, seen = start, len(lines), 0, False
+    while i < n:
+        no_c = lines[i].split("//", 1)[0]
+        if "{" in no_c:
+            seen = True
+        body.append(no_c)
+        depth += _ext_brace_delta(lines[i])
+        i += 1
+        if (seen and depth <= 0) or (not seen and ";" in no_c):
+            break
+    return body, i
+
+
+def _ext_unique_module(base: str, used: Set[str]) -> str:
+    cand, idx = base, 2
+    while cand in used:
+        cand = f"{base}{idx}"
+        idx += 1
+    used.add(cand)
+    return cand
+
+
+def _ext_parse_rs(root: pathlib.Path, fp: pathlib.Path, used_mods: Set[str]) -> _ExtModule:
+    rel = fp.relative_to(root).as_posix()
+    raw_text = fp.read_text(encoding="utf-8", errors="ignore")
+    lines = _ext_strip_rs_tests(raw_text.splitlines())
+    stem = fp.stem
+    parent_tag = fp.parent.parent.name.replace("gh_", "")
+    base_mod = f"{_ext_pascal(parent_tag + '_' + stem) if parent_tag not in ('domain', '') else _ext_pascal(stem)}Spec"
+    hs_module = _ext_unique_module(base_mod, used_mods)
+    types: List[_ExtType] = []
+    raw_fns: List[Tuple[str, str]] = []
+    seen_types: Set[str] = set()
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
+        m_en = _EXT_RS_ENUM_RE.match(line)
+        if m_en:
+            name = m_en.group(1)
+            body, i = _ext_collect_rs_braces(lines, i)
+            if name not in seen_types:
+                seen_types.add(name)
+                joined = "\n".join(body)
+                inner = joined[joined.find("{") + 1 : joined.rfind("}")] if "{" in joined and "}" in joined else ""
+                variants: List[str] = []
+                opaque = False
+                for part in inner.split(","):
+                    p = re.sub(r"#\[[^\]]*\]", "", part).strip()
+                    if not p:
+                        continue
+                    mv = re.match(r"^([A-Z][A-Za-z0-9_]*)$", p)
+                    if mv:
+                        variants.append(mv.group(1))
+                    else:
+                        opaque = True
+                        break
+                types.append(
+                    _ExtType(name=name, kind="enum", variants=variants[:12])
+                    if variants and not opaque
+                    else _ExtType(name=name, kind="opaque")
+                )
+            continue
+        m_st = _EXT_RS_STRUCT_RE.match(line)
+        if m_st:
+            name = m_st.group(1)
+            body, i = _ext_collect_rs_braces(lines, i)
+            if name not in seen_types:
+                seen_types.add(name)
+                joined = "\n".join(body)
+                fields: List[Tuple[str, str]] = []
+                if "{" in joined and "}" in joined:
+                    for part in joined[joined.find("{") + 1 : joined.rfind("}")].split(","):
+                        p = re.sub(r"#\[[^\]]*\]", "", part).strip()
+                        mf = re.match(r"^(?:pub(?:\([^)]*\))?\s+)?([a-z_][A-Za-z0-9_]*)\s*:\s*(.+)$", p, re.DOTALL)
+                        if mf:
+                            fields.append((_ext_safe_field(mf.group(1), camel=True), mf.group(2).strip()))
+                types.append(_ExtType(name=name, kind="record" if fields else "opaque", fields=fields[:12]))
+            continue
+        if _EXT_RS_IMPL_RE.match(line):
+            depth, seen = 0, False
+            while i < n:
+                no_c = lines[i].split("//", 1)[0]
+                if depth == 1:
+                    mf = _EXT_RS_FN_RE.match(no_c)
+                    if mf:
+                        raw_fns.append((mf.group(1), no_c.split("{", 1)[0].strip()))
+                if "{" in no_c:
+                    seen = True
+                depth += _ext_brace_delta(lines[i])
+                i += 1
+                if seen and depth <= 0:
+                    break
+            continue
+        mf = _EXT_RS_FN_RE.match(line)
+        if mf and not line[0].isspace():
+            raw_fns.append((mf.group(1), line.split("//", 1)[0].split("{", 1)[0].strip()))
+        i += 1
+    entry_fn = f"step{hs_module}"
+    fns: List[_ExtFn] = []
+    seen_hs_fns: Set[str] = {entry_fn}
+    for src_name, sig in raw_fns:
+        hs_name = f"{_ext_camel(src_name)}Spec"
+        if hs_name not in seen_hs_fns and hs_name not in EXTRACT_HS_RESERVED:
+            seen_hs_fns.add(hs_name)
+            fns.append(_ExtFn(src_name=src_name, hs_name=hs_name, summary=f"{src_name}: {sig or src_name}"))
+    anchors = [s for s in [t.name for t in types] + [f.src_name for f in fns] if re.search(rf"\b{re.escape(s)}\b", raw_text)]
+    anchors = list(dict.fromkeys(anchors))[:12]
+    return _ExtModule(rel, re.sub(r"[^a-z0-9_]", "_", stem.lower()), hs_module, entry_fn, types, fns, anchors)
+
+
+def _ext_parse_hs(root: pathlib.Path, fp: pathlib.Path, used_mods: Set[str]) -> _ExtModule:
+    rel = fp.relative_to(root).as_posix()
+    raw_text = fp.read_text(encoding="utf-8", errors="ignore")
+    lines = [ln.split("--", 1)[0].rstrip() for ln in raw_text.splitlines() if not ln.lstrip().startswith("#")]
+    stem = fp.stem
+    prefix = "App" if "/dlv-app/" in rel or "/src/App/" in rel else ""
+    hs_module = _ext_unique_module(f"{prefix}{stem}Spec", used_mods)
+    types: List[_ExtType] = []
+    raw_fns: List[Tuple[str, str]] = []
+    seen_types: Set[str] = set()
+    i, n = 0, len(lines)
+
+    def _collect_hs_blk(start: int) -> Tuple[List[str], int]:
+        blk, j = [lines[start]], start + 1
+        while j < n:
+            nxt = lines[j]
+            if not nxt.strip():
+                k = j + 1
+                while k < n and not lines[k].strip():
+                    k += 1
+                if k >= n or not lines[k][0].isspace():
+                    break
+                blk.append(nxt)
+                j += 1
+            elif nxt[0].isspace():
+                blk.append(nxt)
+                j += 1
+            else:
+                break
+        return blk, j
+
+    while i < n:
+        line = lines[i]
+        if not line.strip() or line[0].isspace():
+            i += 1
+            continue
+        m_td = _EXT_HS_TYPE_RE.match(line)
+        if m_td:
+            tname = m_td.group(2)
+            blk, i = _collect_hs_blk(i)
+            if tname in seen_types:
+                continue
+            seen_types.add(tname)
+            joined = re.sub(r"\bderiving\b.*$", "", " ".join(s.strip() for s in blk)).strip()
+            if "=" not in joined or ("{" in joined and "}" not in joined):
+                types.append(_ExtType(name=tname, kind="opaque"))
+                continue
+            rhs = joined.split("=", 1)[1].strip()
+            if "{" in rhs and "}" in rhs and "|" not in rhs.split("{", 1)[0]:
+                fields: List[Tuple[str, str]] = []
+                for part in rhs[rhs.find("{") + 1 : rhs.rfind("}")].split(","):
+                    mf = re.match(r"^([a-z_][A-Za-z0-9_']*)\s*::\s*(.+)$", part.strip())
+                    if mf:
+                        fields.append((_ext_safe_field(mf.group(1), camel=False), mf.group(2).strip()))
+                types.append(_ExtType(name=tname, kind="record" if fields else "opaque", fields=fields[:12]))
+                continue
+            parts = [p.strip() for p in rhs.split("|")]
+            if parts and all(re.match(r"^[A-Z][A-Za-z0-9_']*$", p) for p in parts):
+                types.append(_ExtType(name=tname, kind="enum", variants=parts[:12]))
+            else:
+                types.append(_ExtType(name=tname, kind="opaque"))
+            continue
+        m_fn = _EXT_HS_SIG_RE.match(line)
+        if m_fn:
+            fname = m_fn.group(1)
+            blk, i = _collect_hs_blk(i)
+            sig = " ".join(s.strip() for s in blk)
+            if not _EXT_IO_RE.search(sig) and "forall " not in sig and fname != "main":
+                raw_fns.append((fname, sig))
+            continue
+        i += 1
+    entry_fn = f"step{hs_module}"
+    fns: List[_ExtFn] = []
+    seen_hs_fns: Set[str] = {entry_fn}
+    for src_name, sig in raw_fns:
+        hs_name = f"{src_name}Spec"
+        if hs_name not in seen_hs_fns and hs_name not in EXTRACT_HS_RESERVED:
+            seen_hs_fns.add(hs_name)
+            fns.append(_ExtFn(src_name=src_name, hs_name=hs_name, summary=sig))
+    anchors = [s for s in [t.name for t in types] + [f.src_name for f in fns] if re.search(rf"\b{re.escape(s)}\b", raw_text)]
+    anchors = list(dict.fromkeys(anchors))[:12]
+    return _ExtModule(rel, _ext_snake(prefix + stem), hs_module, entry_fn, types, fns, anchors)
+
+
+def _ext_render_module(mod: _ExtModule, is_rust: bool) -> str:
+    local_names = {t.name for t in mod.types}
+    map_ty = _ext_map_rs_type if is_rust else _ext_map_hs_type
+    used_ctors: Set[str] = set()
+    type_blocks: List[List[str]] = []
+    for t in mod.types:
+        if t.kind == "enum" and t.variants:
+            clean_vars = [v for v in t.variants if v not in used_ctors and not used_ctors.add(v)]
+            if clean_vars:
+                type_blocks.append([f"data {t.name} = {' | '.join(clean_vars)} deriving (Eq, Ord, Show)"])
+                continue
+        if t.kind == "record" and t.fields:
+            ctor = t.name if t.name not in used_ctors else f"Mk{t.name}"
+            used_ctors.add(ctor)
+            blk = [f"data {t.name} = {ctor}"]
+            for idx, (fname, ftype) in enumerate(t.fields):
+                blk.append(f"  {'{' if idx == 0 else ','} {fname} :: {map_ty(ftype, local_names)}")
+            blk.extend(["  }", "  deriving (Eq, Show)"])
+            type_blocks.append(blk)
+            continue
+        ctor = t.name if t.name not in used_ctors else f"Mk{t.name}"
+        used_ctors.add(ctor)
+        type_blocks.append([f"data {t.name} = {ctor} String deriving (Eq, Show)"])
+
+    header = [
+        "{-# LANGUAGE DuplicateRecordFields #-}",
+        "{-# LANGUAGE GHC2021 #-}",
+        "{-# LANGUAGE NoFieldSelectors #-}",
+        "{-# LANGUAGE OverloadedRecordDot #-}",
+        "",
+        f"-- @spec-domain: {mod.spec_domain}",
+        f"-- @target: {mod.rel_path}",
+    ]
+    if mod.anchors:
+        header.append(f"-- @anchor: {mod.rel_path} :: {', '.join(mod.anchors)}")
+    header.extend(["", f"-- | Reverse-extracted outline for `{mod.rel_path}`."])
+
+    def _assemble(t_blks: List[List[str]], fn_list: List[_ExtFn]) -> str:
+        exp_items = [f"{b[0].split()[1]} (..)" for b in t_blks] + [mod.entry_fn] + [f.hs_name for f in fn_list]
+        out = list(header) + [
+            f"module {mod.hs_module}",
+            "  ( " + "\n  , ".join(exp_items),
+            "  )",
+            "where",
+            "",
+            "import SpecPrelude (leafOn)",
+            "",
+        ]
+        for blk in t_blks:
+            out.extend(blk + [""])
+        desc = f"Reverse-extracted outline for {mod.rel_path} ({len(fn_list)} fn(s))"
+        out.extend([f"{mod.entry_fn} :: String -> String", f"{mod.entry_fn} ctx = leafOn ctx {_ext_hs_str(desc)}", ""])
+        for f in fn_list:
+            out.extend([f"{f.hs_name} :: String -> String", f"{f.hs_name} ctx = leafOn ctx {_ext_hs_str(f.summary)}", ""])
+        return "\n".join(out).rstrip() + "\n"
+
+    chosen_t, chosen_f = list(type_blocks), list(mod.fns)
+    while True:
+        src = _assemble(chosen_t, chosen_f)
+        if len(src.splitlines()) <= EXTRACT_MAX_LOC:
+            return src
+        if chosen_f:
+            chosen_f.pop()
+        elif chosen_t:
+            chosen_t.pop()
+        else:
+            return src
+
+
+def _ext_render_outline(mods: Sequence[_ExtModule], default_target: str) -> str:
+    lines = [
+        "{-# LANGUAGE DuplicateRecordFields #-}",
+        "{-# LANGUAGE GHC2021 #-}",
+        "{-# LANGUAGE NoFieldSelectors #-}",
+        "{-# LANGUAGE OverloadedRecordDot #-}",
+        "",
+        "-- @spec-domain: outline",
+        f"-- @target: {default_target}",
+    ]
+    for m in [x for x in mods if x.anchors][:8]:
+        lines.append(f"-- @anchor: {m.rel_path} :: {m.anchors[0]}")
+    lines.extend(["", "-- | Auto-extracted top-level Super Header outline.", "module Outline", "  ( OutlineState (..)", "  , main", "  , specExamples", "  )", "where", ""])
+    for idx, m in enumerate(mods):
+        lines.append(f"import {m.hs_module} qualified as M{idx}")
+    lines.extend([
+        "import SpecPrelude ((|>))",
+        "",
+        "data OutlineState = OutlineState",
+        "  { activeStage :: String",
+        "  }",
+        "  deriving (Eq, Show)",
+        "",
+        "-- | [Entry / Depth 0] Pure outline chaining extracted module entries.",
+        "main :: OutlineState -> OutlineState",
+        "main st =",
+        "  let nextStage =",
+        "        st.activeStage",
+    ])
+    for idx, m in enumerate(mods):
+        lines.append(f"          |> M{idx}.{m.entry_fn}")
+    lines.extend([
+        "   in st {activeStage = nextStage}",
+        "",
+        "-- | Executable smoke examples for `python3 scripts/spec_tool.py run`.",
+        "specExamples :: [(String, String)]",
+        "specExamples =",
+        '  [ ("outline:init", (OutlineState "ready").activeStage)',
+        '  , ("entry:main(leaf)", (main (OutlineState "init")).activeStage)',
+        "  ]",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _ext_discover_sources(root: pathlib.Path, scope: str, explicit_files: Sequence[str]) -> List[pathlib.Path]:
+    if explicit_files:
+        out: List[pathlib.Path] = []
+        for raw in explicit_files:
+            p = pathlib.Path(raw)
+            p = p.resolve() if p.is_absolute() else (root / raw).resolve()
+            if not p.is_file():
+                raise FileNotFoundError(f"source file not found: {raw}")
+            out.append(p)
+        return out
+    files: List[pathlib.Path] = []
+    # Rust layout (`GoldenHammer`).
+    rs_dom = root / "crates" / "gh_domain" / "src"
+    if not rs_dom.is_dir() and (root / "crates").is_dir():
+        cands = sorted(p / "src" for p in (root / "crates").iterdir() if "domain" in p.name and (p / "src").is_dir())
+        if cands:
+            rs_dom = cands[0]
+    if rs_dom.is_dir():
+        files.extend(p for p in sorted(rs_dom.glob("*.rs")) if p.name != "lib.rs")
+        if scope == "game" and (root / "crates").is_dir():
+            for app_dir in sorted(p / "src" for p in (root / "crates").iterdir() if "app" in p.name and (p / "src").is_dir()):
+                files.extend(p for p in sorted(app_dir.glob("*.rs")) if p.name != "main.rs")
+        return files
+    # Haskell layout (`dino-lancer-v`).
+    hs_dom = root / "packages" / "dlv-domain" / "src" / "DLV" / "Domain"
+    if hs_dom.is_dir():
+        files.extend(sorted(hs_dom.glob("*.hs")))
+        if scope == "game":
+            hs_app = root / "packages" / "dlv-app" / "src" / "App"
+            if hs_app.is_dir():
+                files.extend(sorted(hs_app.glob("*.hs")))
+        return files
+    if (root / "packages").is_dir():
+        for dom_src in sorted(p / "src" for p in (root / "packages").iterdir() if "domain" in p.name and (p / "src").is_dir()):
+            files.extend(sorted(dom_src.rglob("*.hs")))
+        if scope == "game":
+            for app_src in sorted(p / "src" for p in (root / "packages").iterdir() if "app" in p.name and (p / "src").is_dir()):
+                files.extend(sorted(app_src.rglob("*.hs")))
+    return files
+
+
+VERBOSE_OUTLINE_FILENAME = "OUTLINE_VERBOSE.txt"
+_CG_HS_SKIP_DECL = {
+    "module", "import", "data", "newtype", "type", "class", "instance",
+    "deriving", "infix", "infixl", "infixr", "foreign", "default", "pattern",
+}
+_CG_HS_SKIP_IDENT = EXTRACT_HS_RESERVED | {
+    "otherwise", "true", "false",
+}
+_CG_RS_SKIP_CALL = {
+    "if", "while", "for", "match", "loop", "return", "let", "fn", "pub", "mut",
+    "Some", "None", "Ok", "Err", "vec", "format", "println", "eprintln",
+    "write", "writeln", "assert", "assert_eq", "assert_ne", "debug_assert",
+    "debug_assert_eq", "panic", "todo", "unimplemented", "unreachable", "matches",
+}
+_CG_IGNORE_GLOBAL = {
+    "id", "go", "min", "max", "abs", "sin", "cos", "tan", "sqrt", "len", "sum",
+    "map", "zip", "any", "all", "not", "and", "or", "mod", "div", "rem", "fst",
+    "snd", "head", "tail", "init", "last", "null", "elem", "show", "read",
+    "pure", "from", "into", "next", "iter", "push", "pop", "get", "set", "new",
+    "default", "clone", "copy", "drop", "swap", "take", "skip", "find", "sort",
+    "fold", "filter", "clamp", "unwrap", "expect", "ok", "err", "some", "none",
+    "insert", "remove", "contains", "is_empty", "as_ref", "to_string",
+    "collect", "extend", "clear", "floor", "ceil", "round", "atan2", "log",
+    "exp", "pow", "fromIntegral", "realToFrac", "concatMap", "foldl", "foldr",
+    "maybe", "either", "lookup", "member", "empty", "singleton", "toList",
+    "fromList", "elems", "keys", "length", "reverse", "concat", "zipWith",
+    "replicate", "takeWhile", "dropWhile", "span", "break", "elemIndex",
+}
+_CG_HS_SIG_RE = re.compile(r"^([a-z_][A-Za-z0-9_']*)\s*::")
+_CG_HS_DEF_RE = re.compile(r"^([a-z_][A-Za-z0-9_']*)\b")
+_CG_HS_MOD_RE = re.compile(r"^module\s+([A-Z][A-Za-z0-9_.]*)")
+_CG_HS_EQ_RE = re.compile(r"(?<![=!<>])=(?![=>])")
+_CG_HS_IDENT_RE = re.compile(r"\b([a-z_][A-Za-z0-9_']*)\b")
+_CG_RS_FN_ANY_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|const\s+|unsafe\s+)?"
+    r"(?:extern\s+\"[^\"]*\"\s+)?fn\s+([a-z_][A-Za-z0-9_]*)\b"
+)
+_CG_RS_CALL_RE = re.compile(
+    r"(?:([A-Za-z0-9_)\]]+)\s*(\.|::)\s*)?([a-z_][A-Za-z0-9_]*)\s*(?:::<[^>]*>)?\s*\("
+)
+_HS_OP_CHARS = set("!#$%&*+./<=>?@\\^|-~:")
+
+
+@dataclass
+class _SrcFn:
+    name: str
+    rel_path: str
+    mod_label: str
+    line_no: int
+    raw_calls: List[str] = field(default_factory=list)
+    resolved_calls: List[Tuple[str, str]] = field(default_factory=list)
+
+
+def _cg_strip_hs_comments_and_strings(text: str) -> List[str]:
+    out: List[str] = []
+    cur: List[str] = []
+    i, n = 0, len(text)
+    block_depth = 0
+    in_str = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "{" and nxt == "-":
+                block_depth += 1
+                cur.append("  ")
+                i += 2
+                continue
+            if ch == "-" and nxt == "}":
+                block_depth -= 1
+                cur.append("  ")
+                i += 2
+                continue
+            if ch == "\n":
+                out.append("".join(cur))
+                cur = []
+            else:
+                cur.append(" ")
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                if nxt == "\n":
+                    out.append("".join(cur))
+                    cur = []
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+                i += 1
+                continue
+            if ch == "\n":
+                in_str = False
+                out.append("".join(cur))
+                cur = []
+                i += 1
+                continue
+            i += 1
+            continue
+        if ch == "{" and nxt == "-":
+            block_depth = 1
+            cur.append("  ")
+            i += 2
+            continue
+        if ch == '"':
+            in_str = True
+            cur.append('""')
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            prev = text[i - 1] if i > 0 else " "
+            j = i
+            while j < n and text[j] == "-":
+                j += 1
+            after = text[j] if j < n else "\n"
+            if prev not in _HS_OP_CHARS and after not in _HS_OP_CHARS:
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+        if ch == "\n":
+            out.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    out.append("".join(cur))
+    return out
+
+
+def _cg_strip_rs_comments_and_strings(text: str) -> List[str]:
+    out: List[str] = []
+    cur: List[str] = []
+    i, n = 0, len(text)
+    in_block = False
+    in_str = False
+    in_char = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_block:
+            if ch == "*" and nxt == "/":
+                in_block = False
+                cur.append("  ")
+                i += 2
+                continue
+            if ch == "\n":
+                out.append("".join(cur))
+                cur = []
+            else:
+                cur.append(" ")
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                if nxt == "\n":
+                    out.append("".join(cur))
+                    cur = []
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+                i += 1
+                continue
+            if ch == "\n":
+                out.append("".join(cur))
+                cur = []
+                i += 1
+                continue
+            i += 1
+            continue
+        if in_char:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'" or ch == "\n":
+                in_char = False
+                if ch == "\n":
+                    out.append("".join(cur))
+                    cur = []
+            i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_block = True
+            cur.append("  ")
+            i += 2
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            cur.append('""')
+            i += 1
+            continue
+        if ch == "'" and i + 2 < n and (text[i + 2] == "'" or text[i + 1] == "\\"):
+            in_char = True
+            i += 1
+            continue
+        if ch == "\n":
+            out.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    out.append("".join(cur))
+    return out
+
+
+def _cg_hs_rhs_fragment(header_line: str) -> str:
+    m_eq = _CG_HS_EQ_RE.search(header_line)
+    # Handle guarded equation headers (`f x | cond = rhs`) before checking bare `=`.
+    pipe_idx = -1
+    for m in re.finditer(r"(?<![|<>=])\|(?![|=])", header_line):
+        pipe_idx = m.start()
+        break
+    if pipe_idx != -1 and (m_eq is None or pipe_idx < m_eq.start()):
+        return header_line[pipe_idx + 1 :]
+    if m_eq is not None:
+        return header_line[m_eq.end() :]
+    return ""
+
+
+def _cg_parse_hs_file(root: pathlib.Path, fp: pathlib.Path) -> List[_SrcFn]:
+    rel = fp.relative_to(root).as_posix()
+    raw_text = fp.read_text(encoding="utf-8", errors="ignore")
+    lines = _cg_strip_hs_comments_and_strings(raw_text)
+    mod_label = fp.stem
+    for ln in lines:
+        mm = _CG_HS_MOD_RE.match(ln)
+        if mm:
+            mod_label = mm.group(1).rsplit(".", 1)[-1]
+            break
+
+    fn_order: List[str] = []
+    fn_map: Dict[str, _SrcFn] = {}
+    call_sets: Dict[str, Set[str]] = {}
+
+    def _ensure_fn(name: str, line_no: int) -> _SrcFn:
+        if name not in fn_map:
+            fn_order.append(name)
+            fn_map[name] = _SrcFn(name=name, rel_path=rel, mod_label=mod_label, line_no=line_no)
+            call_sets[name] = set()
+        return fn_map[name]
+
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or line[0].isspace():
+            i += 1
+            continue
+        first_tok = stripped.split(None, 1)[0]
+        if first_tok in _CG_HS_SKIP_DECL:
+            i += 1
+            while i < n and (not lines[i].strip() or lines[i][0].isspace()):
+                i += 1
+            continue
+        m_sig = _CG_HS_SIG_RE.match(line)
+        if m_sig:
+            fname = m_sig.group(1)
+            if fname not in _CG_HS_SKIP_DECL and fname not in EXTRACT_HS_RESERVED:
+                _ensure_fn(fname, i + 1)
+            i += 1
+            while i < n and (not lines[i].strip() or lines[i][0].isspace()):
+                i += 1
+            continue
+        m_def = _CG_HS_DEF_RE.match(line)
+        if m_def:
+            fname = m_def.group(1)
+            if fname in _CG_HS_SKIP_DECL or fname in EXTRACT_HS_RESERVED:
+                i += 1
+                continue
+            fn = _ensure_fn(fname, i + 1)
+            body_parts = [_cg_hs_rhs_fragment(line)]
+            i += 1
+            while i < n:
+                nxt = lines[i]
+                if not nxt.strip():
+                    k = i + 1
+                    while k < n and not lines[k].strip():
+                        k += 1
+                    if k >= n or not lines[k][0].isspace():
+                        break
+                    i = k
+                    continue
+                if nxt[0].isspace():
+                    body_parts.append(nxt)
+                    i += 1
+                else:
+                    break
+            body = "\n".join(body_parts)
+            # Strip record-dot projections while preserving qualified `Mod.fn` calls.
+            body = re.sub(r"(?<![A-Za-z0-9_])([a-z_][A-Za-z0-9_']*)\.[a-z_][A-Za-z0-9_']*", r"\1", body)
+            body = re.sub(r"(?<=[)\]])\.[a-z_][A-Za-z0-9_']*", "", body)
+            seen = call_sets[fname]
+            for ident in _CG_HS_IDENT_RE.findall(body):
+                if ident not in _CG_HS_SKIP_IDENT and ident not in seen:
+                    seen.add(ident)
+                    fn.raw_calls.append(ident)
+            continue
+        i += 1
+    return [fn_map[name] for name in fn_order]
+
+
+def _cg_parse_rs_file(root: pathlib.Path, fp: pathlib.Path) -> List[_SrcFn]:
+    rel = fp.relative_to(root).as_posix()
+    raw_text = fp.read_text(encoding="utf-8", errors="ignore")
+    no_tests = "\n".join(_ext_strip_rs_tests(raw_text.splitlines()))
+    lines = _cg_strip_rs_comments_and_strings(no_tests)
+    mod_label = fp.stem
+
+    fn_order: List[str] = []
+    fn_map: Dict[str, _SrcFn] = {}
+    call_sets: Dict[str, Set[str]] = {}
+
+    i, n = 0, len(lines)
+    while i < n:
+        m_fn = _CG_RS_FN_ANY_RE.match(lines[i])
+        if not m_fn:
+            i += 1
+            continue
+        fname = m_fn.group(1)
+        start_line = i + 1
+        j = i
+        sig_and_body: List[str] = []
+        depth = 0
+        seen_brace = False
+        is_decl_only = False
+        while j < n:
+            ln = lines[j]
+            if not seen_brace:
+                brace_pos = ln.find("{")
+                semi_pos = ln.find(";")
+                if semi_pos != -1 and (brace_pos == -1 or semi_pos < brace_pos):
+                    is_decl_only = True
+                    j += 1
+                    break
+            if "{" in ln:
+                seen_brace = True
+            sig_and_body.append(ln)
+            depth += ln.count("{") - ln.count("}")
+            j += 1
+            if seen_brace and depth <= 0:
+                break
+        i = max(j, i + 1)
+        if is_decl_only or not seen_brace:
+            continue
+        joined = "\n".join(sig_and_body)
+        body = joined[joined.find("{") + 1 : joined.rfind("}")]
+        if fname not in fn_map:
+            fn_order.append(fname)
+            fn_map[fname] = _SrcFn(name=fname, rel_path=rel, mod_label=mod_label, line_no=start_line)
+            call_sets[fname] = set()
+        fn = fn_map[fname]
+        seen = call_sets[fname]
+        for m_call in _CG_RS_CALL_RE.finditer(body):
+            recv, sep, callee = m_call.group(1), m_call.group(2), m_call.group(3)
+            if callee in _CG_RS_SKIP_CALL:
+                continue
+            if sep == "." and recv != "self":
+                continue
+            if sep == "::" and recv and recv != "Self":
+                token = f"{recv}::{callee}"
+                if token not in seen:
+                    seen.add(token)
+                    fn.raw_calls.append(token)
+                continue
+            if callee not in seen:
+                seen.add(callee)
+                fn.raw_calls.append(callee)
+    return [fn_map[name] for name in fn_order]
+
+
+def _cg_build_graph(
+    root: pathlib.Path, target_files: Sequence[pathlib.Path]
+) -> Tuple[Dict[str, List[_SrcFn]], Dict[Tuple[str, str], _SrcFn]]:
+    all_paths: List[pathlib.Path] = []
+    seen_paths: Set[pathlib.Path] = set()
+
+    def _add(p: pathlib.Path) -> None:
+        rp = p.resolve()
+        if rp.is_file() and rp.suffix in (".hs", ".rs") and rp not in seen_paths:
+            seen_paths.add(rp)
+            all_paths.append(rp)
+
+    for tf in target_files:
+        _add(tf)
+    for tf in list(target_files):
+        parent = tf.resolve().parent
+        if parent.is_dir():
+            for sib in sorted(parent.glob(f"*{tf.suffix}")):
+                _add(sib)
+    try:
+        for disc in _ext_discover_sources(root, scope="game", explicit_files=()):
+            _add(disc)
+    except Exception:
+        pass
+
+    by_file: Dict[str, List[_SrcFn]] = {}
+    fn_map: Dict[Tuple[str, str], _SrcFn] = {}
+    global_by_name: Dict[str, List[Tuple[str, str]]] = {}
+
+    for fp in all_paths:
+        try:
+            fp.relative_to(root)
+        except ValueError:
+            continue
+        fns = _cg_parse_rs_file(root, fp) if fp.suffix == ".rs" else _cg_parse_hs_file(root, fp)
+        rel = fp.relative_to(root).as_posix()
+        by_file[rel] = fns
+        for fn in fns:
+            key = (rel, fn.name)
+            fn_map[key] = fn
+            global_by_name.setdefault(fn.name, []).append(key)
+
+    for rel, fns in by_file.items():
+        local_names = {f.name for f in fns}
+        for fn in fns:
+            resolved: List[Tuple[str, str]] = []
+            seen_keys: Set[Tuple[str, str]] = set()
+            for callee in fn.raw_calls:
+                target_key: Optional[Tuple[str, str]] = None
+                if "::" in callee:
+                    qual_mod, qual_fn = callee.rsplit("::", 1)
+                    if qual_fn in global_by_name:
+                        matched = [k for k in global_by_name[qual_fn] if fn_map[k].mod_label == qual_mod]
+                        if matched:
+                            target_key = matched[0]
+                elif callee in local_names:
+                    target_key = (rel, callee)
+                elif len(callee) > 2 and callee not in _CG_IGNORE_GLOBAL and callee in global_by_name:
+                    target_key = global_by_name[callee][0]
+                if target_key is not None and target_key not in seen_keys:
+                    seen_keys.add(target_key)
+                    resolved.append(target_key)
+            fn.resolved_calls = resolved
+
+    return by_file, fn_map
+
+
+def _cg_render_file_tree(
+    rel_path: str,
+    by_file: Dict[str, List[_SrcFn]],
+    fn_map: Dict[Tuple[str, str], _SrcFn],
+) -> List[str]:
+    fns = by_file.get(rel_path)
+    if fns is None:
+        return [f"  - (target not parsed: {rel_path})"]
+    if not fns:
+        return ["  - (re-export facade / 0 local functions)"]
+
+    called_locally: Set[str] = set()
+    for fn in fns:
+        for crel, cname in fn.resolved_calls:
+            if crel == rel_path and cname != fn.name:
+                called_locally.add(cname)
+    roots = [f for f in fns if f.name not in called_locally] or list(fns)
+
+    lines: List[str] = []
+    seen: Set[Tuple[str, str]] = set()
+
+    def _walk(key: Tuple[str, str], indent: int, stack: Set[Tuple[str, str]]) -> None:
+        fn = fn_map[key]
+        label = fn.name if key[0] == rel_path else f"{fn.mod_label}.{fn.name}"
+        prefix = "  " * indent
+        if key in stack:
+            lines.append(f"{prefix}- {label} [CYCLE]")
+            return
+        if not fn.resolved_calls:
+            tag = "ENTRY / TERMINAL" if indent == 1 else "TERMINAL"
+            lines.append(f"{prefix}- {label} [{tag}]")
+            return
+        if key in seen:
+            lines.append(f"{prefix}- {label} [SEEN]")
+            return
+        seen.add(key)
+        lines.append(f"{prefix}- {label} [ENTRY]" if indent == 1 else f"{prefix}- {label}")
+        next_stack = stack | {key}
+        for ckey in fn.resolved_calls:
+            _walk(ckey, indent + 1, next_stack)
+
+    for root_fn in roots:
+        _walk((rel_path, root_fn.name), 1, set())
+    return lines
+
+
+def cmd_extract(
+    root: pathlib.Path,
+    out_dir: pathlib.Path,
+    scope: str = "domain",
+    explicit_files: Sequence[str] = (),
+    force: bool = False,
+    verify: bool = False,
+    verbose: bool = False,
+) -> int:
+    if out_dir.exists() and list(out_dir.glob("*.hs")) and not force:
+        print(
+            f"[spec-extract:ERR] {out_dir} already contains .hs files. "
+            "Use --out-dir tmp/extracted_spec to preview or --force to overwrite.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        sources = _ext_discover_sources(root, scope, explicit_files)
+    except FileNotFoundError as exc:
+        print(f"[spec-extract:ERR] {exc}", file=sys.stderr)
+        return 1
+    if not sources:
+        print("[spec-extract:ERR] no source files matched selection", file=sys.stderr)
+        return 1
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if force:
+        for old in out_dir.glob("*.hs"):
+            old.unlink()
+        if not verbose:
+            stale_verbose = out_dir / VERBOSE_OUTLINE_FILENAME
+            if stale_verbose.is_file():
+                stale_verbose.unlink()
+
+    (out_dir / "SpecPrelude.hs").write_text(EXTRACT_PRELUDE_SRC, encoding="utf-8")
+    used_mods: Set[str] = {"SpecPrelude", "Outline"}
+    mods: List[_ExtModule] = []
+    for fp in sources:
+        is_rust = fp.suffix == ".rs"
+        mod = _ext_parse_rs(root, fp, used_mods) if is_rust else _ext_parse_hs(root, fp, used_mods)
+        mods.append(mod)
+        (out_dir / f"{mod.hs_module}.hs").write_text(_ext_render_module(mod, is_rust), encoding="utf-8")
+
+    default_target = next(
+        (c for c in ("crates/gh_domain/src/lib.rs", "packages/dlv-domain/src/DLV/Domain.hs") if (root / c).is_file()),
+        mods[0].rel_path,
+    )
+    (out_dir / "Outline.hs").write_text(_ext_render_outline(mods, default_target), encoding="utf-8")
+    verbose_msg = ""
+    if verbose:
+        by_file, fn_map = _cg_build_graph(root, sources)
+        v_lines = [
+            "# Auto-generated by `spec_tool.py extract --verbose`",
+            f"# scope={scope} files={len(mods)}",
+            "",
+        ]
+        for m in mods:
+            v_lines.append(f"=== {m.hs_module} ({m.rel_path}) ===")
+            v_lines.extend(_cg_render_file_tree(m.rel_path, by_file, fn_map))
+            v_lines.append("")
+        verbose_path = out_dir / VERBOSE_OUTLINE_FILENAME
+        verbose_path.write_text("\n".join(v_lines).rstrip() + "\n", encoding="utf-8")
+        verbose_msg = f" + {VERBOSE_OUTLINE_FILENAME}"
+    print(f"[spec-extract:PASS] files={len(mods) + 2}{verbose_msg} scope={scope} -> {out_dir}")
+    if verify:
+        for rc in (
+            cmd_check(root, out_dir, no_ghc=False),
+            cmd_check_anchors(root, out_dir, strict=True),
+            cmd_outline(root, out_dir, file_filter=None, as_json=False, expand_imports=False),
+            cmd_run(root, out_dir),
+        ):
+            if rc != 0:
+                return rc
+    return 0
+
+
+def cmd_build(root: pathlib.Path, spec_dir: pathlib.Path, out_bin: Optional[pathlib.Path] = None) -> int:
+    files, hits = _audit_all_specs(root, spec_dir)
+    if hits:
+        print("[spec-build:FAIL]")
+        for h in hits:
+            print("  " + h)
+        return 1
+    mods = load_spec_modules(root, spec_dir)
+    non_prelude = [m.module_name for m in mods if m.module_name != "SpecPrelude"]
+    import_lines = [f"import qualified {name} ()" for name in non_prelude]
+    main_src = "\n".join(
+        [
+            "module SpecRunnerMain (specRunnerMain) where",
+            *import_lines,
+            "",
+            "specRunnerMain :: IO ()",
+            "specRunnerMain = pure ()",
+            "",
+        ]
+    )
+    ok, elapsed_ms, bin_size, detail = _compile_and_link_runner(root, spec_dir, main_src, out_bin=out_bin)
+    if not ok:
+        print("[spec-build:FAIL]")
+        for line in detail.splitlines():
+            print("  " + line)
+        return 1
+    extra = f" out={out_bin}" if out_bin is not None else ""
+    print(f"[spec-build:PASS] files={len(files)} binary_bytes={bin_size} elapsed_ms={elapsed_ms:.1f} leaked=0{extra}")
+    return 0
+
+
+def _runner_helpers_hs() -> List[str]:
+    return [
+        "import Control.Exception (SomeException, displayException, evaluate, try)",
+        "import Data.List (isInfixOf)",
+        "import System.Exit (exitFailure)",
+        "",
+        "forceStr :: String -> IO String",
+        "forceStr s = evaluate (foldr seq () s) >> pure s",
+        "",
+        "evalCase :: String -> String -> IO String",
+        "evalCase label raw = do",
+        "  res <- try @SomeException (forceStr raw)",
+        "  case res of",
+        "    Right val -> do",
+        '      putStrLn ("[EVAL] " <> label <> " => " <> val)',
+        '      pure "EVAL"',
+        "    Left ex -> do",
+        "      let firstLine = case lines (displayException ex) of",
+        "            (l : _) -> l",
+        "            [] -> displayException ex",
+        '      if "SPEC_LEAF:" `isInfixOf` firstLine',
+        "        then do",
+        '          putStrLn ("[LEAF] " <> label <> " => " <> firstLine)',
+        '          pure "LEAF"',
+        "        else do",
+        '          putStrLn ("[ERROR] " <> label <> " => " <> firstLine)',
+        '          pure "ERROR"',
+    ]
+
+
+def cmd_run(
+    root: pathlib.Path,
+    spec_dir: pathlib.Path,
+    expr: Optional[str] = None,
+    module: Optional[str] = None,
+) -> int:
+    _, hits = _audit_all_specs(root, spec_dir)
+    if hits:
+        print("[spec-run:FAIL]")
+        for h in hits:
+            print("  " + h)
+        return 1
+
+    mods = load_spec_modules(root, spec_dir)
+    by_name = {m.module_name: m for m in mods}
+
+    if expr is not None:
+        if module is not None:
+            if module not in by_name:
+                print(f"[spec-run:FAIL] unknown module: {module}")
+                return 1
+            imports = ["import SpecPrelude"] + ([f"import {module}"] if module != "SpecPrelude" else [])
+        else:
+            imports = [f"import {m.module_name}" for m in mods]
+        main_src = "\n".join(
+            [
+                "{-# OPTIONS_GHC -Wno-unused-imports #-}",
+                "{-# LANGUAGE TypeApplications #-}",
+                "module SpecRunnerMain (specRunnerMain) where",
+                *imports,
+                *_runner_helpers_hs(),
+                "",
+                "specRunnerMain :: IO ()",
+                "specRunnerMain = do",
+                f"  tag <- evalCase {_hs_str(expr)} (show ({expr}))",
+                '  if tag == "ERROR" then exitFailure else pure ()',
+                "",
+            ]
+        )
+    else:
+        target_mod = module or "Outline"
+        if target_mod not in by_name:
+            print(f"[spec-run:FAIL] unknown module: {target_mod}")
+            return 1
+        if "specExamples" not in by_name[target_mod].functions:
+            print(f"[spec-run] {target_mod} does not define `specExamples :: [(String, String)]`.")
+            print('Usage: python3 scripts/spec_tool.py run "<pure Haskell expression>" [--module <Mod>]')
+            return 0
+        main_src = "\n".join(
+            [
+                "{-# LANGUAGE TypeApplications #-}",
+                "module SpecRunnerMain (specRunnerMain) where",
+                f"import {target_mod} (specExamples)",
+                *_runner_helpers_hs(),
+                "",
+                "specRunnerMain :: IO ()",
+                "specRunnerMain = do",
+                "  tags <- mapM (uncurry evalCase) specExamples",
+                '  let evalCnt = length (filter (== "EVAL") tags)',
+                '      leafCnt = length (filter (== "LEAF") tags)',
+                '      errCnt = length (filter (== "ERROR") tags)',
+                "  if errCnt > 0",
+                "    then do",
+                '      putStrLn ("[spec-run:FAIL] evaluated=" <> show evalCnt <> " leaves=" <> show leafCnt <> " errors=" <> show errCnt)',
+                "      exitFailure",
+                '    else putStrLn ("[spec-run:PASS] evaluated=" <> show evalCnt <> " leaves=" <> show leafCnt)',
+                "",
+            ]
+        )
+
+    with tempfile.TemporaryDirectory(prefix="ubx_spec_run_") as run_tmp:
+        bin_path = pathlib.Path(run_tmp) / "spec_runner"
+        ok, _, _, detail = _compile_and_link_runner(root, spec_dir, main_src, out_bin=bin_path)
+        if not ok:
+            print("[spec-run:FAIL]")
+            for line in detail.splitlines():
+                print("  " + line)
+            return 1
+        proc = subprocess.run([str(bin_path)], cwd=str(root), capture_output=True, text=True, check=False)
+        if proc.stdout:
+            print(proc.stdout, end="")
+        if proc.stderr:
+            print(proc.stderr, end="", file=sys.stderr)
+        return proc.returncode
+
+
+def cmd_check(root: pathlib.Path, spec_dir: pathlib.Path, no_ghc: bool) -> int:
+    if not spec_dir.is_dir():
+        print(f"[spec-check:FAIL] missing directory: {spec_dir}")
+        return 1
+    files = sorted(spec_dir.glob("*.hs"))
+    hits: List[str] = []
+    for fp in files:
+        hits.extend(audit_spec_file(root, fp))
+    if not no_ghc:
+        hits.extend(run_ghc_check(root, spec_dir, files))
+    if hits:
+        print("[spec-check:FAIL]")
+        for h in hits:
+            print("  " + h)
+        return 1
+    mode = "static-only" if no_ghc else "ghc -fno-code"
+    print(f"[spec-check:PASS] files={len(files)} mode={mode} violations=0")
+    return 0
+
+
+def _render_fn_tree(
+    fn_name: str,
+    local_mod: SpecModule,
+    global_fns: Dict[str, Tuple[SpecModule, DeclSpec]],
+    indent: int,
+    stack: Set[str],
+    lines: List[str],
+    expand_imports: bool = False,
+) -> None:
+    prefix = "  " * indent
+    if fn_name in local_mod.functions:
+        mod, fn = local_mod, local_mod.functions[fn_name]
+        qual = fn_name
+        is_external = False
+    elif fn_name in global_fns:
+        mod, fn = global_fns[fn_name]
+        qual = f"{mod.module_name}.{fn_name}"
+        is_external = True
+    else:
+        return
+
+    is_entry = (not is_external) and fn_name == ENTRY_FN_NAME
+    if fn.status == "LEAF":
+        if is_external:
+            tag = f"REF -> LEAF: \"{fn.leaf_intent}\""
+        elif is_entry:
+            tag = f"ENTRY / LEAF: \"{fn.leaf_intent}\""
+        else:
+            tag = f"LEAF: \"{fn.leaf_intent}\""
+        lines.append(f"{prefix}- {qual} [{tag}]")
+        return
+
+    if is_external and not expand_imports:
+        lines.append(f"{prefix}- {qual} [REF -> EXPANDED]")
+        return
+
+    if fn_name in stack:
+        lines.append(f"{prefix}- {qual} [CYCLE]")
+        return
+
+    label = "ENTRY / EXPANDED" if is_entry else "EXPANDED"
+    lines.append(f"{prefix}- {qual} [{label}]")
+    for il in fn.inline_leaves:
+        lines.append(f"{prefix}  * [INLINE LEAF: \"{il}\"]")
+    next_stack = stack | {fn_name}
+    for callee in fn.calls:
+        _render_fn_tree(callee, mod, global_fns, indent + 1, next_stack, lines, expand_imports=expand_imports)
+
+
+def build_outline_data(
+    modules: Sequence[SpecModule],
+    file_filter: Optional[str],
+    expand_imports: bool = False,
+) -> Dict[str, object]:
+    global_fns: Dict[str, Tuple[SpecModule, DeclSpec]] = {}
+    for m in modules:
+        for fname, fn in m.functions.items():
+            if fname in NON_OUTLINE_FNS:
+                continue
+            global_fns.setdefault(fname, (m, fn))
+
+    selected = []
+    for m in modules:
+        if m.module_name == "SpecPrelude":
+            continue
+        if file_filter and file_filter not in (m.module_name, m.rel_path, pathlib.Path(m.rel_path).name):
+            continue
+        selected.append(m)
+
+    selected.sort(
+        key=lambda m: (
+            0 if m.module_name == ENTRY_MODULE_NAME else (1 if ENTRY_FN_NAME in m.functions else 2),
+            m.module_name,
+        )
+    )
+
+    out_mods = []
+    for m in selected:
+        outline_fns = {k: v for k, v in m.functions.items() if k not in NON_OUTLINE_FNS}
+        called_locally: Set[str] = set()
+        for fn in outline_fns.values():
+            for c in fn.calls:
+                if c in outline_fns:
+                    called_locally.add(c)
+        roots = [
+            name
+            for kind, name in m.decl_order
+            if kind == "fn" and name in outline_fns and name not in called_locally
+        ]
+        if not roots:
+            roots = list(outline_fns.keys())
+        if ENTRY_FN_NAME in roots:
+            roots = [ENTRY_FN_NAME] + [r for r in roots if r != ENTRY_FN_NAME]
+
+        tree_lines: List[str] = []
+        for r in roots:
+            _render_fn_tree(r, m, global_fns, 1, set(), tree_lines, expand_imports=expand_imports)
+
+        exp_cnt = sum(1 for f in outline_fns.values() if f.status == "EXPANDED")
+        leaf_cnt = sum(1 for f in outline_fns.values() if f.status == "LEAF")
+        inline_cnt = sum(len(f.inline_leaves) for f in outline_fns.values())
+        out_mods.append(
+            {
+                "module": m.module_name,
+                "path": m.rel_path,
+                "domain": m.domain,
+                "entry": ENTRY_FN_NAME if ENTRY_FN_NAME in outline_fns else None,
+                "loc": m.loc,
+                "targets": m.targets,
+                "types": list(m.types.keys()),
+                "expanded": exp_cnt,
+                "leaves": leaf_cnt,
+                "inline_leaves": inline_cnt,
+                "tree": tree_lines,
+            }
+        )
+    return {"modules": out_mods}
+
+
+def cmd_outline(
+    root: pathlib.Path,
+    spec_dir: pathlib.Path,
+    file_filter: Optional[str],
+    as_json: bool,
+    expand_imports: bool = False,
+    verbose: bool = False,
+) -> int:
+    mods = load_spec_modules(root, spec_dir)
+    if verbose:
+        selected = [
+            m
+            for m in mods
+            if m.module_name != "SpecPrelude"
+            and (not file_filter or file_filter in (m.module_name, m.rel_path, pathlib.Path(m.rel_path).name))
+        ]
+        selected.sort(
+            key=lambda m: (
+                0 if m.module_name == ENTRY_MODULE_NAME else (1 if ENTRY_FN_NAME in m.functions else 2),
+                m.module_name,
+            )
+        )
+        target_paths = [
+            (root / t).resolve()
+            for m in selected
+            for t in m.targets
+            if (root / t).is_file()
+        ]
+        by_file, fn_map = _cg_build_graph(root, target_paths)
+        out_mods = []
+        for m in selected:
+            target_entries = []
+            for t in m.targets:
+                rel = t.replace("\\", "/")
+                target_entries.append({"target": rel, "tree": _cg_render_file_tree(rel, by_file, fn_map)})
+            out_mods.append({"module": m.module_name, "path": m.rel_path, "targets": target_entries})
+        if as_json:
+            print(json.dumps({"verbose": True, "modules": out_mods}, indent=2, ensure_ascii=False))
+            return 0
+        for m in out_mods:
+            print(f"=== {m['module']} ({m['path']}) ===")
+            for entry in m["targets"]:  # type: ignore[index]
+                print(f"  @target: {entry['target']}")
+                for line in entry["tree"]:
+                    print(line)
+        return 0
+    data = build_outline_data(mods, file_filter, expand_imports=expand_imports)
+    if as_json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    for m in data["modules"]:  # type: ignore[index]
+        print(f"=== {m['module']} ({m['path']}, {m['loc']} LOC) ===")
+        if m["domain"]:
+            print(f"  domain: {m['domain']}")
+        if m.get("entry"):
+            print(f"  entry: {m['entry']}")
+        if m["targets"]:
+            print(f"  targets: {', '.join(m['targets'])}")
+        if m["types"]:
+            print(f"  types: {', '.join(m['types'])}")
+        print(
+            f"  nodes: expanded={m['expanded']} leaf={m['leaves']} inline_leaf={m['inline_leaves']}"
+        )
+        for line in m["tree"]:
+            print(line)
+    return 0
+
+
+def _git_stdout(root: pathlib.Path, args: Sequence[str]) -> Tuple[int, str]:
+    proc = subprocess.run(["git", *args], cwd=str(root), capture_output=True, text=True, check=False)
+    return proc.returncode, proc.stdout
+
+
+def _compare_modules(before: Optional[SpecModule], after: Optional[SpecModule]) -> List[Dict[str, object]]:
+    events: List[Dict[str, object]] = []
+    if before is None and after is not None:
+        for tname in after.types:
+            events.append({"change": "TYPE_ADDED", "name": tname})
+        for fname, fn in after.functions.items():
+            events.append({"change": f"FN_ADDED [{fn.status}]", "name": fname, "intent": fn.leaf_intent})
+        return events
+    if before is not None and after is None:
+        for tname in before.types:
+            events.append({"change": "TYPE_REMOVED", "name": tname})
+        for fname in before.functions:
+            events.append({"change": "FN_REMOVED", "name": fname})
+        return events
+    assert before is not None and after is not None
+
+    for tname, tdecl in after.types.items():
+        if tname not in before.types:
+            events.append({"change": "TYPE_ADDED", "name": tname})
+        elif before.types[tname].raw_text != tdecl.raw_text:
+            events.append({"change": "TYPE_MODIFIED", "name": tname})
+    for tname in before.types:
+        if tname not in after.types:
+            events.append({"change": "TYPE_REMOVED", "name": tname})
+
+    for fname, afn in after.functions.items():
+        if fname not in before.functions:
+            events.append({"change": f"FN_ADDED [{afn.status}]", "name": fname, "intent": afn.leaf_intent})
+            continue
+        bfn = before.functions[fname]
+        if bfn.raw_text == afn.raw_text:
+            continue
+        if bfn.status == "LEAF" and afn.status == "EXPANDED":
+            chg = "FN_DRILLED_DOWN (LEAF -> EXPANDED)"
+        elif bfn.status == "EXPANDED" and afn.status == "LEAF":
+            chg = "FN_COLLAPSED (EXPANDED -> LEAF)"
+        else:
+            chg = f"FN_MODIFIED [{afn.status}]"
+        events.append({"change": chg, "name": fname, "intent": afn.leaf_intent})
+    for fname in before.functions:
+        if fname not in after.functions:
+            events.append({"change": "FN_REMOVED", "name": fname})
+    return events
+
+
+def compute_spec_diff(
+    root: pathlib.Path, spec_dir: pathlib.Path, base: str, staged: bool
+) -> Dict[str, object]:
+    spec_rel = str(spec_dir.relative_to(root)).replace("\\", "/")
+    rc_base, _ = _git_stdout(root, ["rev-parse", "--verify", base])
+    has_base = rc_base == 0
+
+    changed_paths: Set[str] = set()
+    if staged:
+        _, out = _git_stdout(root, ["diff", "--cached", "--name-only", "--", spec_rel])
+        changed_paths.update(p.strip() for p in out.splitlines() if p.strip().endswith(".hs"))
+    else:
+        if has_base:
+            _, out = _git_stdout(root, ["diff", base, "--name-only", "--", spec_rel])
+            changed_paths.update(p.strip() for p in out.splitlines() if p.strip().endswith(".hs"))
+        _, st_out = _git_stdout(root, ["status", "--porcelain", "-uall", "--", spec_rel])
+        for line in st_out.splitlines():
+            if len(line) >= 4:
+                p = line[3:].strip().strip('"')
+                if " -> " in p:
+                    p = p.split(" -> ", 1)[1].strip('"')
+                if p.endswith(".hs"):
+                    changed_paths.add(p)
+
+    all_spec_files = sorted(
+        str(fp.relative_to(root)).replace("\\", "/") for fp in spec_dir.glob("*.hs")
+    )
+    untouched = [p for p in all_spec_files if p not in changed_paths and pathlib.Path(p).name != PRELUDE_NAME]
+
+    changed_entries: List[Dict[str, object]] = []
+    affected_targets: Set[str] = set()
+    for rel in sorted(changed_paths):
+        before_text: Optional[str] = None
+        if has_base:
+            rc, content = _git_stdout(root, ["show", f"{base}:{rel}"])
+            if rc == 0:
+                before_text = content
+        after_text: Optional[str] = None
+        if staged:
+            rc, content = _git_stdout(root, ["show", f":{rel}"])
+            if rc == 0:
+                after_text = content
+        else:
+            fp = root / rel
+            if fp.is_file():
+                after_text = fp.read_text(encoding="utf-8")
+
+        before_mod = parse_spec_text(rel, before_text) if before_text is not None else None
+        after_mod = parse_spec_text(rel, after_text) if after_text is not None else None
+        events = _compare_modules(before_mod, after_mod)
+        targets = (after_mod or before_mod).targets if (after_mod or before_mod) else []
+        anchors = [asdict(a) for a in ((after_mod or before_mod).anchors if (after_mod or before_mod) else [])]
+        affected_targets.update(targets)
+
+        hunk_lines = list(
+            difflib.unified_diff(
+                (before_text or "").splitlines(),
+                (after_text or "").splitlines(),
+                fromfile=f"a/{rel}",
+                tofile=f"b/{rel}",
+                lineterm="",
+                n=2,
+            )
+        )
+        changed_entries.append(
+            {
+                "path": rel,
+                "module": (after_mod or before_mod).module_name if (after_mod or before_mod) else rel,
+                "targets": targets,
+                "anchors": anchors,
+                "events": events,
+                "hunks": hunk_lines,
+            }
+        )
+
+    return {
+        "base": base if has_base else None,
+        "staged": staged,
+        "changed": changed_entries,
+        "affected_targets": sorted(affected_targets),
+        "untouched_modules": untouched,
+    }
+
+
+def cmd_diff(root: pathlib.Path, spec_dir: pathlib.Path, base: str, staged: bool, as_json: bool) -> int:
+    data = compute_spec_diff(root, spec_dir, base, staged)
+    if as_json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    changed = data["changed"]
+    if not changed:
+        print(f"[spec-diff] No changes detected under {spec_dir.name}/.")
+        print(f"  untouched: {', '.join(data['untouched_modules']) or '(none)'}")
+        return 0
+    print(f"[spec-diff] base={data['base'] or '(unborn)'} staged={data['staged']}")
+    for entry in changed:  # type: ignore[union-attr]
+        print(f"\n=== {entry['module']} ({entry['path']}) ===")
+        print(f"  @target: {', '.join(entry['targets']) or '(none)'}")
+        for ev in entry["events"]:
+            extra = f" — \"{ev['intent']}\"" if ev.get("intent") else ""
+            print(f"  * {ev['change']}: {ev['name']}{extra}")
+        if entry["hunks"]:
+            print("  --- diff ---")
+            for hl in entry["hunks"][:80]:
+                print("  " + hl)
+            if len(entry["hunks"]) > 80:
+                print(f"  ... ({len(entry['hunks']) - 80} more lines)")
+    print(f"\nAffected @target files ({len(data['affected_targets'])}): {', '.join(data['affected_targets']) or '(none)'}")
+    print(f"Untouched spec modules (skip full audit): {', '.join(data['untouched_modules']) or '(none)'}")
+    return 0
+
+
+def check_anchors_data(root: pathlib.Path, spec_dir: pathlib.Path) -> Tuple[List[str], List[str]]:
+    mods = load_spec_modules(root, spec_dir)
+    ok_lines: List[str] = []
+    warn_lines: List[str] = []
+    for mod in mods:
+        for anch in mod.anchors:
+            tgt = root / anch.path
+            if not tgt.is_file():
+                warn_lines.append(f"[DRIFT-WARN] {mod.rel_path}: missing anchor file `{anch.path}`")
+                continue
+            body = tgt.read_text(encoding="utf-8")
+            for sym in anch.symbols:
+                if re.search(rf"\b{re.escape(sym)}\b", body):
+                    ok_lines.append(f"[OK] {mod.rel_path}: {anch.path} :: {sym}")
+                else:
+                    warn_lines.append(f"[DRIFT-WARN] {mod.rel_path}: missing symbol `{sym}` in `{anch.path}`")
+    return ok_lines, warn_lines
+
+
+def cmd_check_anchors(root: pathlib.Path, spec_dir: pathlib.Path, strict: bool) -> int:
+    ok_lines, warn_lines = check_anchors_data(root, spec_dir)
+    for line in ok_lines:
+        print(line)
+    for line in warn_lines:
+        print(line)
+    status = "FAIL" if (strict and warn_lines) else "PASS"
+    print(f"[spec-anchors:{status}] ok={len(ok_lines)} warnings={len(warn_lines)} strict={strict}")
+    return 1 if (strict and warn_lines) else 0
+
+
+def run_self_test() -> int:
+    failures: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="spec_tool_selftest_") as td:
+        root = pathlib.Path(td)
+        specs = root / DEFAULT_SPEC_DIR
+        specs.mkdir(parents=True)
+        (root / "src").mkdir()
+        (root / "src" / "demo.rs").write_text("pub fn alpha() {}\npub struct State {}\n", encoding="utf-8")
+        (root / "src" / "Demo.hs").write_text("module Demo where\nbeta :: Int\nbeta = 1\n", encoding="utf-8")
+
+        prelude_src = (
+            "{-# LANGUAGE GHC2021 #-}\n"
+            "module SpecPrelude (leaf, leafOn, (|>)) where\n"
+            "leaf :: String -> a\n"
+            'leaf m = error ("SPEC_LEAF: " <> m)\n'
+            "leafOn :: d -> String -> a\n"
+            'leafOn !_d m = error ("SPEC_LEAF: " <> m)\n'
+            "infixl 1 |>\n"
+            "(|>) :: a -> (a -> b) -> b\n"
+            "x |> f = f x\n"
+        )
+        (specs / "SpecPrelude.hs").write_text(prelude_src, encoding="utf-8")
+
+        valid_v1 = (
+            "{-# LANGUAGE GHC2021 #-}\n"
+            "{-# LANGUAGE OverloadedRecordDot #-}\n"
+            "-- @spec-domain: demo\n"
+            "-- @target: src/demo.rs\n"
+            "-- @anchor: src/demo.rs :: alpha, State\n"
+            "-- @anchor: src/Demo.hs :: beta\n"
+            "module DemoSpec (Phase (..), runDemo) where\n"
+            "import SpecPrelude (leafOn, (|>))\n"
+            "data Phase = Init | Done deriving (Eq, Show)\n"
+            "runDemo ::\n"
+            "  Phase ->\n"
+            "  Phase\n"
+            "runDemo p =\n"
+            "  p |> stepOne |> stepTwo\n"
+            "stepOne :: Phase -> Phase\n"
+            'stepOne p = leafOn p "First step"\n'
+            "stepTwo :: Phase -> Phase\n"
+            "stepTwo p = case p of\n"
+            '  Init -> leafOn p "Handle init"\n'
+            "  Done -> Done\n"
+        )
+        demo_spec = specs / "DemoSpec.hs"
+        demo_spec.write_text(valid_v1, encoding="utf-8")
+
+        # 1. check passes with real ghc -fno-code and 0 leaks.
+        if cmd_check(root, specs, no_ghc=False) != 0:
+            failures.append("Expected valid DemoSpec to pass `check`")
+
+        # 2. outline classifies EXPANDED, LEAF, inline leaf, guard callees, and multiline signature.
+        out = build_outline_data(load_spec_modules(root, specs), None)
+        mod_out = out["modules"][0]  # type: ignore[index]
+        if mod_out["expanded"] != 2 or mod_out["leaves"] != 1 or mod_out["inline_leaves"] != 1:
+            failures.append(f"Unexpected outline counts: {mod_out}")
+
+        # 2b. guard callee extraction + cross-module [REF] rendering.
+        guard_src = (
+            "{-# LANGUAGE GHC2021 #-}\n"
+            "-- @target: src/demo.rs\n"
+            "module GuardSpec (entry) where\n"
+            "import DemoSpec (runDemo, Phase (..))\n"
+            "import SpecPrelude (leafOn)\n"
+            "entry :: Phase -> Phase\n"
+            "entry p\n"
+            "  | guardPred p = runDemo p\n"
+            "  | otherwise = p\n"
+            "guardPred :: Phase -> Bool\n"
+            'guardPred p = leafOn p "Check guard"\n'
+        )
+        (specs / "GuardSpec.hs").write_text(guard_src, encoding="utf-8")
+        if cmd_check(root, specs, no_ghc=False) != 0:
+            failures.append("Expected GuardSpec to pass `check`")
+        g_out = build_outline_data(load_spec_modules(root, specs), "GuardSpec")
+        g_tree = "\n".join(g_out["modules"][0]["tree"])  # type: ignore[index]
+        if "guardPred [LEAF:" not in g_tree or "[REF -> EXPANDED]" not in g_tree:
+            failures.append(f"Expected guardPred child and cross-module REF in outline, got:\n{g_tree}")
+        if g_tree.count("- guardPred") != 1:
+            failures.append(f"guardPred should appear only under entry, got:\n{g_tree}")
+
+        # 4a. untracked file discovery via `git status -uall` before committing.
+        subprocess.run(["git", "init", "-q"], cwd=str(root), check=True)
+        subprocess.run(["git", "config", "user.email", "t@t"], cwd=str(root), check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=str(root), check=True)
+        untracked_diff = compute_spec_diff(root, specs, "HEAD", staged=False)
+        untracked_paths = {e["path"] for e in untracked_diff["changed"]}  # type: ignore[index]
+        if f"{DEFAULT_SPEC_DIR}/DemoSpec.hs" not in untracked_paths or f"{DEFAULT_SPEC_DIR}/GuardSpec.hs" not in untracked_paths:
+            failures.append(f"Expected untracked {DEFAULT_SPEC_DIR}/*.hs via -uall, got {untracked_paths}")
+        (specs / "GuardSpec.hs").unlink()
+
+        # 3. check-anchors validates both .rs and .hs and detects missing symbols.
+        ok_a, warn_a = check_anchors_data(root, specs)
+        if len(ok_a) != 3 or len(warn_a) != 0:
+            failures.append(f"Unexpected anchors result: ok={ok_a} warn={warn_a}")
+        bad_anchor = specs / "DemoSpec.hs"
+        bad_anchor.write_text(valid_v1.replace("beta", "missing_sym"), encoding="utf-8")
+        _, warn_b = check_anchors_data(root, specs)
+        if len(warn_b) != 1:
+            failures.append(f"Expected 1 missing anchor warning, got {warn_b}")
+        bad_anchor.write_text(valid_v1, encoding="utf-8")
+
+        # 4b. diff detects FN_DRILLED_DOWN (LEAF -> EXPANDED) and isolates @target.
+        subprocess.run(["git", "add", "."], cwd=str(root), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(root), check=True)
+
+        valid_v2 = valid_v1.replace(
+            'stepOne p = leafOn p "First step"',
+            'stepOne p = case p of\n  Init -> Done\n  Done -> Done',
+        )
+        demo_spec.write_text(valid_v2, encoding="utf-8")
+        diff_res = compute_spec_diff(root, specs, "HEAD", staged=False)
+        ev_map = {e["name"]: e["change"] for e in diff_res["changed"][0]["events"]}  # type: ignore[index]
+        if ev_map.get("stepOne") != "FN_DRILLED_DOWN (LEAF -> EXPANDED)":
+            failures.append(f"Expected FN_DRILLED_DOWN for stepOne, got {ev_map}")
+        if diff_res["affected_targets"] != ["src/demo.rs"]:
+            failures.append(f"Expected affected_targets=['src/demo.rs'], got {diff_res['affected_targets']}")
+
+        # 5. negative check guards: >200 LOC, forbidden extension, System.IO, IO type, undefined, missing @target.
+        bad_file = specs / "BadSpec.hs"
+        cases = [
+            ("over_loc", "-- @target: src/demo.rs\nmodule BadSpec where\n" + ("\n" * 201)),
+            ("ext_gadts", "{-# LANGUAGE GADTs #-}\n-- @target: src/demo.rs\nmodule BadSpec where\n"),
+            ("impure_io", "-- @target: src/demo.rs\nmodule BadSpec where\nimport System.IO\n"),
+            ("io_type", "-- @target: src/demo.rs\nmodule BadSpec where\nf :: IO ()\nf = undefined\n"),
+            ("missing_target", "-- @target: src/nope.rs\nmodule BadSpec where\n"),
+        ]
+        for label, body in cases:
+            bad_file.write_text(body, encoding="utf-8")
+            hits = audit_spec_file(root, bad_file)
+            if not hits:
+                failures.append(f"Expected audit violation for {label}, got 0")
+        bad_file.unlink()
+
+        # 6. Outline.main validation + ordering + build + run (no Main.main collision).
+        outline_missing_main = (
+            "{-# LANGUAGE GHC2021 #-}\n"
+            "-- @target: src/demo.rs\n"
+            "module Outline (specExamples) where\n"
+            "specExamples :: [(String, String)]\n"
+            "specExamples = []\n"
+        )
+        outline_path = specs / "Outline.hs"
+        outline_path.write_text(outline_missing_main, encoding="utf-8")
+        if not any("must declare a pure `main` entry function" in h for h in audit_spec_file(root, outline_path)):
+            failures.append("Expected audit violation when Outline.hs omits pure `main`")
+
+        outline_src = (
+            "{-# LANGUAGE GHC2021 #-}\n"
+            "-- @target: src/demo.rs\n"
+            "module Outline (main, leafDemo, specExamples) where\n"
+            "import DemoSpec (Phase (..), runDemo)\n"
+            "import SpecPrelude (leafOn)\n"
+            "main :: Phase -> Phase\n"
+            "main = runDemo\n"
+            "leafDemo :: Phase -> Phase\n"
+            'leafDemo p = leafOn p "Synthetic leaf"\n'
+            "specExamples :: [(String, String)]\n"
+            "specExamples =\n"
+            '  [ ("done", show (main Done))\n'
+            '  , ("leaf", show (leafDemo Init))\n'
+            "  ]\n"
+        )
+        outline_path.write_text(outline_src, encoding="utf-8")
+        full_outline = build_outline_data(load_spec_modules(root, specs), None)
+        first_mod = full_outline["modules"][0]  # type: ignore[index]
+        first_tree = "\n".join(first_mod["tree"])
+        if first_mod["module"] != "Outline" or first_mod["entry"] != "main":
+            failures.append(f"Expected Outline with entry=main first, got {first_mod}")
+        if "- main [ENTRY / EXPANDED]" not in first_tree:
+            failures.append(f"Expected `- main [ENTRY / EXPANDED]` in Outline tree, got:\n{first_tree}")
+        if cmd_build(root, specs) != 0:
+            failures.append("Expected `build` to pass on DemoSpec + Outline")
+        if cmd_run(root, specs, expr="main Done") != 0:
+            failures.append("Expected `run` inline `main Done` [EVAL] to pass")
+        if cmd_run(root, specs, expr="Outline.main Done") != 0:
+            failures.append("Expected `run` inline `Outline.main Done` [EVAL] to pass")
+        if cmd_run(root, specs, expr="leafDemo Init") != 0:
+            failures.append("Expected `run` inline [LEAF] to pass")
+        if cmd_run(root, specs) != 0:
+            failures.append("Expected `run` default Outline.specExamples to pass")
+
+        # 7. extract bootstraps empty dir for both .rs and .hs and guards non-empty overwrite.
+        ext_rs_dir = root / "tmp_ext_rs"
+        if cmd_extract(root, ext_rs_dir, explicit_files=["src/demo.rs"], verify=True) != 0:
+            failures.append("Expected `extract --verify` to pass on synthetic Rust source")
+        if cmd_extract(root, ext_rs_dir, explicit_files=["src/demo.rs"], force=False) == 0:
+            failures.append("Expected `extract` without --force to fail on non-empty dir")
+        hs_demo = root / "src" / "DemoHs.hs"
+        hs_demo.write_text(
+            "module DemoHs where\n"
+            "data Mode = A | B deriving (Eq, Show)\n"
+            "stepMode :: Mode -> Mode\n"
+            "stepMode x = helperMode x\n"
+            "helperMode :: Mode -> Mode\n"
+            "helperMode x = leafMode (leafMode x)\n"
+            "leafMode :: Mode -> Mode\n"
+            "leafMode x = x\n"
+            "loopMode :: Mode -> Mode\n"
+            "loopMode x = loopMode x\n",
+            encoding="utf-8",
+        )
+        ext_hs_dir = root / "tmp_ext_hs"
+        if cmd_extract(root, ext_hs_dir, explicit_files=["src/DemoHs.hs"], verify=True, verbose=True) != 0:
+            failures.append("Expected `extract --verify --verbose` to pass on synthetic Haskell source")
+        hs_vfile = ext_hs_dir / VERBOSE_OUTLINE_FILENAME
+        if not hs_vfile.is_file():
+            failures.append("Expected OUTLINE_VERBOSE.txt from Haskell `extract --verbose`")
+        else:
+            hs_vtxt = hs_vfile.read_text(encoding="utf-8")
+            for tok in ("[ENTRY]", "[TERMINAL]", "[CYCLE]"):
+                if tok not in hs_vtxt:
+                    failures.append(f"Expected {tok} in Haskell OUTLINE_VERBOSE.txt, got:\n{hs_vtxt}")
+
+        # 8. verbose call-stack outline for both Rust and Haskell.
+        rs_cg = root / "src" / "cg_demo.rs"
+        rs_cg.write_text(
+            "pub fn entry() { helper(); helper(); }\n"
+            "fn helper() { leaf_term(); }\n"
+            "fn leaf_term() {}\n"
+            "fn cycle_fn() { cycle_fn(); }\n",
+            encoding="utf-8",
+        )
+        ext_rs_cg = root / "tmp_ext_rs_cg"
+        if cmd_extract(root, ext_rs_cg, explicit_files=["src/cg_demo.rs"], verify=True, verbose=True) != 0:
+            failures.append("Expected `extract --verify --verbose` to pass on synthetic Rust call graph")
+        rs_vfile = ext_rs_cg / VERBOSE_OUTLINE_FILENAME
+        if not rs_vfile.is_file():
+            failures.append("Expected OUTLINE_VERBOSE.txt from Rust `extract --verbose`")
+        else:
+            rs_vtxt = rs_vfile.read_text(encoding="utf-8")
+            for tok in ("[ENTRY]", "[TERMINAL]", "[CYCLE]"):
+                if tok not in rs_vtxt:
+                    failures.append(f"Expected {tok} in Rust OUTLINE_VERBOSE.txt, got:\n{rs_vtxt}")
+        if cmd_outline(root, ext_hs_dir, file_filter=None, as_json=False, verbose=True) != 0:
+            failures.append("Expected `outline --verbose` to succeed on Haskell specs")
+        if cmd_outline(root, ext_rs_cg, file_filter=None, as_json=False, verbose=True) != 0:
+            failures.append("Expected `outline --verbose` to succeed on Rust specs")
+
+    if failures:
+        print("[spec-tool:SELFTEST-FAIL]")
+        for f in failures:
+            print("  " + f)
+        return 1
+    print("[spec-tool:SELFTEST-PASS] checks=8 violations=0")
+    return 0
+
+
+def main(
+    argv: Optional[Sequence[str]] = None,
+    default_root: Optional[pathlib.Path] = None,
+) -> int:
+    effective_root = default_root if default_root is not None else pathlib.Path.cwd()
+    ap = argparse.ArgumentParser(description="Outliner-style Haskell Super Header tool.")
+    ap.add_argument("--root", type=pathlib.Path, default=effective_root, help="Project root directory.")
+    ap.add_argument("--spec-dir", type=str, default=DEFAULT_SPEC_DIR, help="Relative spec headers directory.")
+    ap.add_argument("--self-test", action="store_true", help="Run synthetic self-tests.")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_chk = sub.add_parser("check", help="Validate outline rules and run ghc -fno-code.")
+    p_chk.add_argument("--no-ghc", action="store_true", help="Skip ghc invocation.")
+
+    p_bld = sub.add_parser("build", help="Compile & link spec_headers/*.hs into a native binary.")
+    p_bld.add_argument("--out", type=pathlib.Path, default=None, help="Optional output binary path.")
+
+    p_run = sub.add_parser("run", help="Run Outline.specExamples or a 1-line pure Haskell expression.")
+    p_run.add_argument("expr", nargs="?", default=None, help="Optional 1-line pure Haskell expression.")
+    p_run.add_argument("-m", "--module", type=str, default=None, help="Restrict scope to a single spec module.")
+
+    p_out = sub.add_parser("outline", help="Print hierarchical [EXPANDED]/[LEAF] tree.")
+    p_out.add_argument("--file", type=str, default=None, help="Filter by module or filename.")
+    p_out.add_argument("--expand-imports", action="store_true", help="Recursively expand imported spec functions.")
+    p_out.add_argument("--verbose", action="store_true", help="Trace full source call stacks down to terminal functions.")
+    p_out.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_dif = sub.add_parser("diff", help="Summarize spec git diff as Intent Delta.")
+    p_dif.add_argument("--base", type=str, default="HEAD", help="Git base ref.")
+    p_dif.add_argument("--staged", action="store_true", help="Compare staged diff only.")
+    p_dif.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_anc = sub.add_parser("check-anchors", help="Verify @anchor symbol existence.")
+    p_anc.add_argument("--strict", action="store_true", help="Exit 1 on any missing anchor.")
+
+    p_ext = sub.add_parser("extract", help="Bootstrap spec_headers/*.hs from source code.")
+    p_ext.add_argument("--scope", choices=["domain", "game"], default="domain", help="Source scan scope.")
+    p_ext.add_argument("--files", nargs="*", default=[], help="Explicit source file paths instead of --scope.")
+    p_ext.add_argument("--out-dir", type=str, default=None, help="Output directory (defaults to --spec-dir).")
+    p_ext.add_argument("--force", action="store_true", help="Overwrite existing *.hs files in target dir.")
+    p_ext.add_argument("--verify", action="store_true", help="Run check/check-anchors/outline/run after extract.")
+    p_ext.add_argument(
+        "--verbose",
+        action="store_true",
+        help=f"Also write full source call-stack outline file ({VERBOSE_OUTLINE_FILENAME}).",
+    )
+
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+
+    root = args.root.resolve()
+    spec_dir = root / args.spec_dir
+    if args.cmd == "check":
+        return cmd_check(root, spec_dir, no_ghc=args.no_ghc)
+    if args.cmd == "build":
+        return cmd_build(root, spec_dir, out_bin=args.out)
+    if args.cmd == "run":
+        return cmd_run(root, spec_dir, expr=args.expr, module=args.module)
+    if args.cmd == "outline":
+        return cmd_outline(
+            root,
+            spec_dir,
+            file_filter=args.file,
+            as_json=args.json,
+            expand_imports=args.expand_imports,
+            verbose=args.verbose,
+        )
+    if args.cmd == "diff":
+        return cmd_diff(root, spec_dir, base=args.base, staged=args.staged, as_json=args.json)
+    if args.cmd == "check-anchors":
+        return cmd_check_anchors(root, spec_dir, strict=args.strict)
+    if args.cmd == "extract":
+        out_dir = (
+            (pathlib.Path(args.out_dir) if pathlib.Path(args.out_dir).is_absolute() else root / args.out_dir)
+            if args.out_dir
+            else spec_dir
+        )
+        return cmd_extract(
+            root,
+            out_dir,
+            scope=args.scope,
+            explicit_files=args.files,
+            force=args.force,
+            verify=args.verify,
+            verbose=args.verbose,
+        )
+
+    ap.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

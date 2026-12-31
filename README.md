@@ -16,6 +16,7 @@ ubuntunux_asset_manager/
 ├── tools/
 │   ├── audio/                  # ADR-013 폐루프 프로시저럴 오디오 (dsp_core, sc_pipeline, audit_audio, templates/_template_nrt.scd, tests/)
 │   ├── cleanup_tmp_runs.py     # 로컬 tmp/ 3단 자동 정리기
+│   ├── spec_tool.py            # 전 언어 공용 Haskell 아웃라이너 슈퍼 헤더(spec_headers) CLI
 │   ├── verify_asset_manager.py # 통합 검증 러너
 │   └── visualize_data.py       # 웹 Data Atlas 생성기
 └── crates/
