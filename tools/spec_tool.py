@@ -1818,6 +1818,376 @@ def _resolve_sync_anchors_in_text(
     return new_text, changed, notes
 
 
+def _resolve_is_pure_auto_spec(
+    m: SpecModule,
+    orig_text: str,
+    live_targets: Sequence[str],
+) -> bool:
+    if "-- | Reverse-extracted outline for" not in orig_text:
+        return False
+    if len(live_targets) != 1 or pathlib.Path(live_targets[0]).suffix not in (".rs", ".hs"):
+        return False
+    if m.imports != ["SpecPrelude"]:
+        return False
+    step_fn = f"step{m.module_name}"
+    if step_fn not in m.functions:
+        return False
+    for fn in m.functions.values():
+        if fn.status != "LEAF":
+            return False
+        if fn.signature != f"{fn.name} :: String -> String":
+            return False
+        if fn.name == step_fn:
+            if not fn.leaf_intent.startswith("Reverse-extracted outline for "):
+                return False
+        elif not fn.name.endswith("Spec"):
+            return False
+    return True
+
+
+def _resolve_sync_pure_auto(
+    root: pathlib.Path,
+    m: SpecModule,
+    orig_text: str,
+    primary_tgt: str,
+) -> Tuple[str, bool, List[str]]:
+    tgt = root / primary_tgt
+    is_rust = tgt.suffix == ".rs"
+    parsed = _ext_parse_rs(root, tgt, set()) if is_rust else _ext_parse_hs(root, tgt, set())
+    parsed.hs_module = m.module_name
+    parsed.entry_fn = f"step{m.module_name}"
+    if m.domain:
+        parsed.spec_domain = m.domain
+    new_text = _ext_render_module(parsed, is_rust)
+    if new_text == orig_text:
+        return orig_text, False, []
+
+    new_mod = parse_spec_text(m.rel_path, new_text)
+    step_fn = f"step{m.module_name}"
+    old_t = m.types
+    new_t = new_mod.types
+    t_add = [k for k in new_t if k not in old_t]
+    t_del = [k for k in old_t if k not in new_t]
+    t_mod = [k for k in new_t if k in old_t and new_t[k].raw_text != old_t[k].raw_text]
+
+    old_f = {k: v for k, v in m.functions.items() if k != step_fn}
+    new_f = {k: v for k, v in new_mod.functions.items() if k != step_fn}
+    f_add = [k for k in new_f if k not in old_f]
+    f_del = [k for k in old_f if k not in new_f]
+    f_mod = [k for k in new_f if k in old_f and new_f[k].leaf_intent != old_f[k].leaf_intent]
+
+    notes: List[str] = []
+    if t_add:
+        notes.append(f"+type {', '.join(t_add)}")
+    if t_del:
+        notes.append(f"-type {', '.join(t_del)}")
+    if t_mod:
+        notes.append(f"~type {', '.join(t_mod)}")
+    if f_add:
+        notes.append(f"+fn {', '.join(f_add)}")
+    if f_del:
+        notes.append(f"-fn {', '.join(f_del)}")
+    if f_mod:
+        notes.append(f"~fn {', '.join(f_mod)}")
+    if not notes:
+        notes.append("anchors synced")
+    return new_text, True, notes
+
+
+def _resolve_edit_exports(
+    text: str,
+    remove_names: Set[str],
+    add_names: Sequence[str],
+) -> str:
+    if not remove_names and not add_names:
+        return text
+    mod_match = re.search(r"^module\s+([A-Z][A-Za-z0-9_.]*)", text, re.MULTILINE)
+    if not mod_match:
+        return text
+    mod_name = mod_match.group(1)
+    pos = mod_match.end()
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    if text[pos : pos + 5] == "where" and (pos + 5 == n or not (text[pos + 5].isalnum() or text[pos + 5] == "_")):
+        return text
+    if pos >= n or text[pos] != "(":
+        return text
+
+    open_idx = pos
+    depth = 0
+    close_idx = -1
+    for i in range(open_idx, n):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                close_idx = i
+                break
+    if close_idx == -1:
+        return text
+
+    after_idx = close_idx + 1
+    while after_idx < n and text[after_idx].isspace():
+        after_idx += 1
+    if not (
+        text[after_idx : after_idx + 5] == "where"
+        and (after_idx + 5 == n or not (text[after_idx + 5].isalnum() or text[after_idx + 5] == "_"))
+    ):
+        return text
+
+    inner = text[open_idx + 1 : close_idx]
+    is_multiline = "\n" in inner
+    items: List[str] = []
+    cur_chars: List[str] = []
+    depth = 0
+    for ch in inner:
+        if ch == "(":
+            depth += 1
+            cur_chars.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur_chars.append(ch)
+        elif ch == "," and depth == 0:
+            item = "".join(cur_chars).strip()
+            if item:
+                items.append(item)
+            cur_chars = []
+        else:
+            cur_chars.append(ch)
+    tail = "".join(cur_chars).strip()
+    if tail:
+        items.append(tail)
+
+    def _item_ident(it: str) -> str:
+        clean = re.sub(r"--[^\n]*", "", it).strip()
+        m_id = re.match(r"^([a-zA-Z_][A-Za-z0-9_']*)", clean)
+        return m_id.group(1) if m_id else clean
+
+    kept_items: List[str] = []
+    kept_idents: Set[str] = set()
+    for it in items:
+        ident = _item_ident(it)
+        if ident in remove_names:
+            continue
+        kept_items.append(it)
+        kept_idents.add(ident)
+    for name in add_names:
+        if name not in kept_idents:
+            kept_items.append(name)
+            kept_idents.add(name)
+
+    if is_multiline:
+        if kept_items:
+            exp_block = "\n  ( " + "\n  , ".join(kept_items) + "\n  )\n"
+        else:
+            exp_block = " ()\n"
+        new_hdr = f"module {mod_name}{exp_block}where"
+    else:
+        new_hdr = f"module {mod_name} ({', '.join(kept_items)}) where"
+    return text[: mod_match.start()] + new_hdr + text[after_idx + 5 :]
+
+
+def _resolve_is_auto_leaf_stub(fn: DeclSpec, step_fn: str, is_rust: bool) -> bool:
+    if fn.status != "LEAF" or fn.name == step_fn or not fn.name.endswith("Spec"):
+        return False
+    if fn.signature != f"{fn.name} :: String -> String":
+        return False
+    if is_rust:
+        return bool(re.match(r"^[a-z_][A-Za-z0-9_]*:\s", fn.leaf_intent))
+    return "::" in fn.leaf_intent
+
+
+def _resolve_remove_top_level_fn(lines: List[str], fn_name: str) -> List[str]:
+    out: List[str] = []
+    sig_re = re.compile(rf"^{re.escape(fn_name)}\s*::")
+    def_re = re.compile(rf"^{re.escape(fn_name)}\b")
+    i = 0
+    n = len(lines)
+    removed_any = False
+    while i < n:
+        ln = lines[i]
+        if (not ln[:1].isspace()) and (sig_re.match(ln) or def_re.match(ln)):
+            removed_any = True
+            i += 1
+            while i < n:
+                nxt = lines[i]
+                if not nxt.strip():
+                    j = i + 1
+                    while j < n and not lines[j].strip():
+                        j += 1
+                    if j >= n or not lines[j][:1].isspace():
+                        break
+                    i += 1
+                elif nxt[:1].isspace():
+                    i += 1
+                else:
+                    break
+            continue
+        out.append(ln)
+        i += 1
+    if not removed_any:
+        return lines
+    collapsed: List[str] = []
+    blank_run = 0
+    for ln in out:
+        if not ln.strip():
+            blank_run += 1
+            if blank_run <= 1:
+                collapsed.append(ln)
+        else:
+            blank_run = 0
+            collapsed.append(ln)
+    while collapsed and not collapsed[-1].strip():
+        collapsed.pop()
+    return collapsed
+
+
+def _resolve_ensure_leaf_on_import(text: str, need_leaf_on: bool) -> str:
+    lines = text.splitlines()
+    had_nl = text.endswith("\n")
+    imp_re = re.compile(r"^import\s+SpecPrelude\s*\(([^)]*)\)\s*$")
+    if need_leaf_on:
+        for i, ln in enumerate(lines):
+            mi = imp_re.match(ln)
+            if mi:
+                names = [s.strip() for s in mi.group(1).split(",") if s.strip()]
+                if "leafOn" not in names:
+                    names.append("leafOn")
+                    lines[i] = f"import SpecPrelude ({', '.join(names)})"
+                return "\n".join(lines) + ("\n" if had_nl else "")
+            if re.match(r"^import\s+SpecPrelude\s*$", ln):
+                return text
+        insert_at = len(lines)
+        for i, ln in enumerate(lines):
+            if ln.strip() == "where" or re.search(r"\bwhere\s*$", ln):
+                insert_at = i + 1
+                break
+        if insert_at < len(lines) and lines[insert_at].strip() == "":
+            insert_at += 1
+        lines.insert(insert_at, "import SpecPrelude (leafOn)")
+        return "\n".join(lines) + ("\n" if had_nl else "")
+
+    # Remove unused `leafOn` import if no longer referenced in the body.
+    body_start = 0
+    for i, ln in enumerate(lines):
+        if ln.startswith("import "):
+            body_start = i + 1
+    body_code = strip_hs_comments_and_strings("\n".join(lines[body_start:]), strip_strings=True)
+    if re.search(r"\bleafOn\b", body_code):
+        return text
+    new_lines: List[str] = []
+    for ln in lines:
+        mi = imp_re.match(ln)
+        if mi:
+            names = [s.strip() for s in mi.group(1).split(",") if s.strip() and s.strip() != "leafOn"]
+            if names:
+                new_lines.append(f"import SpecPrelude ({', '.join(names)})")
+            continue
+        new_lines.append(ln)
+    return "\n".join(new_lines) + ("\n" if had_nl else "")
+
+
+def _resolve_sync_custom_body(
+    root: pathlib.Path,
+    m: SpecModule,
+    cur_text: str,
+    primary_tgt: str,
+    outline_text: str,
+) -> Tuple[str, bool, List[str]]:
+    tgt = root / primary_tgt
+    is_rust = tgt.suffix == ".rs"
+    parsed = _ext_parse_rs(root, tgt, set()) if is_rust else _ext_parse_hs(root, tgt, set())
+    parsed.hs_module = m.module_name
+    parsed.entry_fn = f"step{m.module_name}"
+    ext_by_hs = {ef.hs_name: ef for ef in parsed.fns}
+    cur_mod = parse_spec_text(m.rel_path, cur_text)
+    step_fn = f"step{m.module_name}"
+
+    notes: List[str] = []
+    remove_names: Set[str] = set()
+    add_names: List[str] = []
+    body_changed = False
+    had_nl = cur_text.endswith("\n")
+    lines = cur_text.splitlines()
+
+    # 1. Modify & Delete existing auto-generated leafOn stubs (never touch EXPANDED or custom notes).
+    for fn in list(cur_mod.functions.values()):
+        if not _resolve_is_auto_leaf_stub(fn, step_fn, is_rust):
+            continue
+        if fn.name in ext_by_hs:
+            ef = ext_by_hs[fn.name]
+            expected_lit = _ext_hs_str(ef.summary)
+            if f'"{fn.leaf_intent}"' != expected_lit:
+                new_def = f"{ef.hs_name} ctx = leafOn ctx {expected_lit}"
+                pat = re.compile(rf"^{re.escape(fn.name)}\s+[A-Za-z0-9_']+\s*=\s*leafOn\b")
+                replaced = False
+                for idx, ln in enumerate(lines):
+                    if pat.match(ln):
+                        lines[idx] = new_def
+                        replaced = True
+                        break
+                if replaced:
+                    notes.append(f"updated {fn.name}")
+                    body_changed = True
+        else:
+            ref_re = re.compile(rf"\b{re.escape(fn.name)}\b")
+            used_elsewhere = any(
+                other.name != fn.name and ref_re.search(other.raw_text)
+                for other in cur_mod.functions.values()
+            )
+            used_in_outline = bool(ref_re.search(outline_text))
+            if not used_elsewhere and not used_in_outline:
+                new_lines = _resolve_remove_top_level_fn(lines, fn.name)
+                if new_lines != lines:
+                    lines = new_lines
+                    remove_names.add(fn.name)
+                    notes.append(f"removed {fn.name}")
+                    body_changed = True
+
+    # 2. Add new auto-leaf stubs for uncovered functions (stay within EXTRACT_MAX_LOC).
+    added_any = False
+    for ef in parsed.fns:
+        candidates = {ef.hs_name, ef.src_name, _ext_camel(ef.src_name)}
+        if any(c in cur_mod.functions for c in candidates):
+            continue
+        if len(lines) + 3 > EXTRACT_MAX_LOC:
+            continue
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(f"{ef.hs_name} :: String -> String")
+        lines.append(f"{ef.hs_name} ctx = leafOn ctx {_ext_hs_str(ef.summary)}")
+        add_names.append(ef.hs_name)
+        notes.append(f"added {ef.hs_name}")
+        body_changed = True
+        added_any = True
+
+    if not body_changed:
+        return cur_text, False, []
+
+    # 3. Update auto-generated step entry count ONLY if it still has the exact auto-generated wording.
+    step_decl = cur_mod.functions.get(step_fn)
+    if step_decl is not None and re.match(
+        r"^Reverse-extracted outline for .+ \(\d+ fn\(s\)\)$",
+        step_decl.leaf_intent,
+    ):
+        updated_mod = parse_spec_text(m.rel_path, "\n".join(lines) + "\n")
+        fn_cnt = sum(1 for k in updated_mod.functions if k != step_fn)
+        new_step_desc = f"Reverse-extracted outline for {primary_tgt} ({fn_cnt} fn(s))"
+        step_pat = re.compile(rf"^{re.escape(step_fn)}\s+[A-Za-z0-9_']+\s*=\s*leafOn\b")
+        for idx, ln in enumerate(lines):
+            if step_pat.match(ln):
+                lines[idx] = f"{step_fn} ctx = leafOn ctx {_ext_hs_str(new_step_desc)}"
+                break
+
+    new_text = "\n".join(lines) + ("\n" if had_nl else "")
+    new_text = _resolve_edit_exports(new_text, remove_names, add_names)
+    new_text = _resolve_ensure_leaf_on_import(new_text, need_leaf_on=added_any)
+    return new_text, new_text != cur_text, notes
+
+
 def _render_verbose_outline_text(
     root: pathlib.Path,
     scope: str,
@@ -1893,7 +2263,9 @@ def cmd_resolve(
             continue
         surviving_mods.append(m)
 
-    # Phase B: sync @target / @anchor on surviving specs without altering expanded bodies.
+    # Phase B: sync surviving specs (full sync for pure auto specs; zoom-preserving sync for custom specs).
+    outline_path = spec_dir / f"{ENTRY_MODULE_NAME}.hs"
+    outline_text = outline_path.read_text(encoding="utf-8") if outline_path.is_file() else ""
     active_entries: List[Tuple[str, str, str, bool]] = []  # (sort_key, hs_module, rel_target, has_step)
     covered_targets: Set[str] = set()
     used_mods: Set[str] = {"SpecPrelude", ENTRY_MODULE_NAME}
@@ -1901,20 +2273,42 @@ def cmd_resolve(
         used_mods.add(m.module_name)
         fp = root / m.rel_path
         orig_text = fp.read_text(encoding="utf-8")
-        is_rev_ext = "-- | Reverse-extracted outline for" in orig_text
-        new_text, changed, notes = _resolve_sync_anchors_in_text(root, orig_text, allow_backfill=is_rev_ext)
-        if changed:
-            detail = f"{m.rel_path} ({'; '.join(notes)})" if notes else m.rel_path
-            actions.append(("SYNC-ANCHOR", detail))
-            synced_cnt += 1
-            if not dry_run:
-                fp.write_text(new_text, encoding="utf-8")
         live_targets = [t.replace("\\", "/") for t in m.targets if (root / t).is_file()]
         for lt in live_targets:
             covered_targets.add(lt)
-        step_fn = f"step{m.module_name}"
-        has_step = bool(re.search(rf"^{re.escape(step_fn)}\s*::\s*String\s*->\s*String\s*$", orig_text, re.MULTILINE))
         primary_tgt = live_targets[0] if live_targets else m.module_name
+        eff_text = orig_text
+        if _resolve_is_pure_auto_spec(m, orig_text, live_targets):
+            new_text, changed, notes = _resolve_sync_pure_auto(root, m, orig_text, primary_tgt)
+            if changed:
+                detail = f"{m.rel_path} ({'; '.join(notes)})" if notes else m.rel_path
+                actions.append(("MODIFY", detail))
+                synced_cnt += 1
+                eff_text = new_text
+                if not dry_run:
+                    fp.write_text(new_text, encoding="utf-8")
+        else:
+            anc_text, anc_changed, anc_notes = _resolve_sync_anchors_in_text(
+                root, orig_text, allow_backfill=True
+            )
+            body_changed = False
+            body_notes: List[str] = []
+            final_text = anc_text
+            if len(live_targets) == 1 and pathlib.Path(primary_tgt).suffix in (".rs", ".hs"):
+                final_text, body_changed, body_notes = _resolve_sync_custom_body(
+                    root, m, anc_text, primary_tgt, outline_text
+                )
+            if body_changed or anc_changed:
+                all_notes = anc_notes + body_notes
+                tag = "MODIFY" if body_changed else "SYNC-ANCHOR"
+                detail = f"{m.rel_path} ({'; '.join(all_notes)})" if all_notes else m.rel_path
+                actions.append((tag, detail))
+                synced_cnt += 1
+                eff_text = final_text
+                if not dry_run:
+                    fp.write_text(final_text, encoding="utf-8")
+        step_fn = f"step{m.module_name}"
+        has_step = bool(re.search(rf"^{re.escape(step_fn)}\s*::\s*String\s*->\s*String\s*$", eff_text, re.MULTILINE))
         active_entries.append((primary_tgt, m.module_name, primary_tgt, has_step))
 
     # Phase C: generate new specs for uncovered source files.
@@ -1937,7 +2331,6 @@ def cmd_resolve(
     active_entries.sort(key=lambda e: e[0])
 
     # Phase D: safely sync Outline.hs (regenerate only auto-extracted outlines).
-    outline_path = spec_dir / f"{ENTRY_MODULE_NAME}.hs"
     outline_rel = (
         outline_mod.rel_path
         if outline_mod is not None
@@ -2065,7 +2458,10 @@ def cmd_extract(
         (c for c in ("crates/gh_domain/src/lib.rs", "packages/dlv-domain/src/DLV/Domain.hs") if (root / c).is_file()),
         mods[0].rel_path,
     )
-    (out_dir / "Outline.hs").write_text(_ext_render_outline(mods, default_target), encoding="utf-8")
+    (out_dir / "Outline.hs").write_text(
+        _ext_render_outline(sorted(mods, key=lambda m: m.rel_path), default_target),
+        encoding="utf-8",
+    )
     verbose_msg = ""
     if verbose:
         by_file, fn_map = _cg_build_graph(root, sources)
@@ -2969,13 +3365,91 @@ def run_self_test() -> int:
             failures.append("Expected default-scope `resolve --verify` to pass idempotently")
         if {p.name for p in all_specs.glob("*.hs")} != expected_specs:
             failures.append("Expected default resolve not to drop or duplicate specs")
+        outline_after_ext = (all_specs / "Outline.hs").read_text(encoding="utf-8")
+        if cmd_resolve(all_root, all_specs, verify=True) != 0:
+            failures.append("Expected repeated `resolve --verify` to pass idempotently")
+        if (all_specs / "Outline.hs").read_text(encoding="utf-8") != outline_after_ext:
+            failures.append("Expected `extract` and `resolve` to produce identical Outline.hs ordering")
+
+        # 11. resolve performs declaration-level ADD / DELETE / MODIFY for pure auto and mixed custom specs.
+        mod_root = root / "resolve_modify_proj"
+        mod_src = mod_root / "crates" / "gh_domain" / "src"
+        mod_src.mkdir(parents=True)
+        (mod_src / "pure_mod.rs").write_text(
+            "pub enum OldKind { A, B }\n"
+            "pub struct Item { pub hp: i32 }\n"
+            "pub fn removed_fn() {}\n"
+            "pub fn changed_fn(x: i32) -> i32 { x }\n",
+            encoding="utf-8",
+        )
+        (mod_src / "mixed_mod.rs").write_text(
+            "pub fn keep_fn() {}\n"
+            "pub fn old_stub() {}\n"
+            "pub fn sig_changed(a: i32) -> i32 { a }\n",
+            encoding="utf-8",
+        )
+        mod_specs = mod_root / DEFAULT_SPEC_DIR
+        if cmd_extract(mod_root, mod_specs, verify=True) != 0:
+            failures.append("Expected initial extract for resolve-modify self-test to pass")
+        # Customize mixed_mod spec: expand keepFnSpec and customize step entry note.
+        mixed_spec_path = mod_specs / "MixedModSpec.hs"
+        mixed_orig = mixed_spec_path.read_text(encoding="utf-8")
+        mixed_custom = mixed_orig.replace(
+            'stepMixedModSpec ctx = leafOn ctx "Reverse-extracted outline for crates/gh_domain/src/mixed_mod.rs (3 fn(s))"',
+            'stepMixedModSpec ctx = leafOn ctx "Keep custom mixed note"',
+        ).replace(
+            'keepFnSpec ctx = leafOn ctx "keep_fn: pub fn keep_fn()"',
+            "keepFnSpec ctx = ctx",
+        )
+        mixed_spec_path.write_text(mixed_custom, encoding="utf-8")
+
+        # Modify both Rust files (add / delete / modify types & functions).
+        (mod_src / "pure_mod.rs").write_text(
+            "pub struct Item { pub hp: i32, pub mana: i32 }\n"
+            "pub struct FreshType { pub ok: bool }\n"
+            "pub fn changed_fn(x: i32, y: i32) -> i32 { x + y }\n"
+            "pub fn brand_new_fn() {}\n",
+            encoding="utf-8",
+        )
+        (mod_src / "mixed_mod.rs").write_text(
+            "pub fn keep_fn() {}\n"
+            "pub fn sig_changed(a: i32, b: i32) -> i32 { a + b }\n"
+            "pub fn newly_added() {}\n",
+            encoding="utf-8",
+        )
+        if cmd_resolve(mod_root, mod_specs, verify=True) != 0:
+            failures.append("Expected declaration-level `resolve --verify` to pass")
+        pure_after = (mod_specs / "PureModSpec.hs").read_text(encoding="utf-8")
+        for must_have in ("FreshType", "mana", "brandNewFnSpec", "x: i32, y: i32"):
+            if must_have not in pure_after:
+                failures.append(f"Expected `{must_have}` in resolved PureModSpec.hs, got:\n{pure_after}")
+        for must_gone in ("OldKind", "removedFnSpec"):
+            if must_gone in pure_after:
+                failures.append(f"Expected `{must_gone}` removed from resolved PureModSpec.hs, got:\n{pure_after}")
+        mixed_after = mixed_spec_path.read_text(encoding="utf-8")
+        for must_have in (
+            "Keep custom mixed note",
+            "keepFnSpec ctx = ctx",
+            "a: i32, b: i32",
+            "newlyAddedSpec",
+        ):
+            if must_have not in mixed_after:
+                failures.append(f"Expected `{must_have}` in resolved MixedModSpec.hs, got:\n{mixed_after}")
+        if "oldStubSpec" in mixed_after:
+            failures.append(f"Expected `oldStubSpec` removed from resolved MixedModSpec.hs, got:\n{mixed_after}")
+        if cmd_resolve(mod_root, mod_specs, verify=True) != 0:
+            failures.append("Expected second idempotent resolve-modify run to pass")
+        if (mod_specs / "PureModSpec.hs").read_text(encoding="utf-8") != pure_after:
+            failures.append("Expected PureModSpec.hs to be unchanged on second resolve")
+        if mixed_spec_path.read_text(encoding="utf-8") != mixed_after:
+            failures.append("Expected MixedModSpec.hs to be unchanged on second resolve")
 
     if failures:
         print("[spec-tool:SELFTEST-FAIL]")
         for f in failures:
             print("  " + f)
         return 1
-    print("[spec-tool:SELFTEST-PASS] checks=10 violations=0")
+    print("[spec-tool:SELFTEST-PASS] checks=11 violations=0")
     return 0
 
 
