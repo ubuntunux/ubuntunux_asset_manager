@@ -608,18 +608,26 @@ def audit_spec_file(root: pathlib.Path, fp: pathlib.Path, max_loc: int = MAX_SPE
 
     mod = parse_spec_text(rel, text)
     if not is_prelude:
-        if not mod.targets:
-            hits.append(f"{rel}:1: missing required `-- @target: <path>` metadata")
-        for tgt in mod.targets:
-            tgt_path = root / tgt
-            if not tgt_path.is_file():
-                hits.append(f"{rel}:1: @target path does not exist: {tgt}")
         if mod.module_name == ENTRY_MODULE_NAME and ENTRY_FN_NAME not in mod.functions:
             hits.append(
                 f"{rel}:1: `{ENTRY_MODULE_NAME}` must declare a pure `{ENTRY_FN_NAME}` entry function"
             )
 
     return hits
+
+
+def collect_target_warnings(root: pathlib.Path, spec_dir: pathlib.Path) -> List[str]:
+    warns: List[str] = []
+    for mod in load_spec_modules(root, spec_dir):
+        if pathlib.Path(mod.rel_path).name == PRELUDE_NAME:
+            continue
+        if not mod.targets:
+            warns.append(f"[WARN] {mod.rel_path}: missing -- @target: <path> metadata")
+            continue
+        for tgt in mod.targets:
+            if not (root / tgt).is_file():
+                warns.append(f"[WARN] {mod.rel_path}: @target path does not exist: {tgt}")
+    return warns
 
 
 def run_ghc_check(root: pathlib.Path, spec_dir: pathlib.Path, files: Sequence[pathlib.Path]) -> List[str]:
@@ -1281,6 +1289,7 @@ def _ext_render_module(mod: _ExtModule, is_rust: bool, max_loc: int = MAX_SPEC_L
 
 
 def _ext_render_outline(mods: Sequence[_ExtModule], default_target: str) -> str:
+    _ = mods
     lines = [
         "{-# LANGUAGE DuplicateRecordFields #-}",
         "{-# LANGUAGE GHC2021 #-}",
@@ -1288,13 +1297,14 @@ def _ext_render_outline(mods: Sequence[_ExtModule], default_target: str) -> str:
         "{-# LANGUAGE OverloadedRecordDot #-}",
         "",
         f"-- @target: {default_target}",
-    ]
-    for m in [x for x in mods if x.anchors][:8]:
-        lines.append(f"-- @anchor: {m.rel_path} :: {m.anchors[0]}")
-    lines.extend(["", "module Outline", "  ( OutlineState (..)", "  , main", "  , specExamples", "  )", "where", ""])
-    for m in mods:
-        lines.append(f"import qualified {m.hs_module} ()")
-    lines.extend([
+        "",
+        "module Outline",
+        "  ( OutlineState (..)",
+        "  , main",
+        "  , specExamples",
+        "  )",
+        "where",
+        "",
         "import SpecPrelude (leafOn)",
         "",
         "data OutlineState = OutlineState",
@@ -1311,7 +1321,7 @@ def _ext_render_outline(mods: Sequence[_ExtModule], default_target: str) -> str:
         '  , ("entry:main(leaf)", (main (OutlineState "init")).activeStage)',
         "  ]",
         "",
-    ])
+    ]
     return "\n".join(lines)
 
 
@@ -2492,22 +2502,8 @@ def cmd_resolve(
     )
     outline_text = outline_path.read_text(encoding="utf-8") if outline_path.is_file() else ""
     if _resolve_is_auto_outline(outline_mod, outline_text) and active_entries:
-        outline_ext_mods: List[_ExtModule] = []
-        for _, hs_mod, rel_tgt in active_entries:
-            tgt_path = root / rel_tgt
-            anchors: List[str] = []
-            if tgt_path.is_file():
-                parsed = (
-                    _ext_parse_rs(root, tgt_path, set(), strip_dirs=eff_cfg.strip_dirs)
-                    if tgt_path.suffix == ".rs"
-                    else _ext_parse_hs(root, tgt_path, set(), strip_dirs=eff_cfg.strip_dirs)
-                )
-                anchors = parsed.anchors
-            outline_ext_mods.append(
-                _ExtModule(rel_tgt, "", hs_mod, _step_fn_name(hs_mod), [], [], anchors)
-            )
-        default_target = CONFIG_FILENAME if (root / CONFIG_FILENAME).is_file() else outline_ext_mods[0].rel_path
-        new_outline_text = _ext_render_outline(outline_ext_mods, default_target)
+        default_target = CONFIG_FILENAME if (root / CONFIG_FILENAME).is_file() else active_entries[0][2]
+        new_outline_text = _ext_render_outline((), default_target)
         if new_outline_text != outline_text:
             actions.append(("SYNC-OUTLINE", outline_rel))
             synced_cnt += 1
@@ -2810,11 +2806,13 @@ def cmd_check(
         for h in hits:
             print("  " + h)
         return 1
+    target_warns = collect_target_warnings(root, spec_dir)
     _, anchor_warns = check_anchors_data(root, spec_dir)
-    for w in anchor_warns:
+    all_warns = target_warns + anchor_warns
+    for w in all_warns:
         print(w)
     mode = "static-only" if no_ghc else "ghc -fno-code"
-    warn_suffix = f" anchor_warnings={len(anchor_warns)}" if anchor_warns else ""
+    warn_suffix = f" warnings={len(all_warns)}" if all_warns else ""
     print(f"[spec-check:PASS] files={len(files)} mode={mode} violations=0{warn_suffix}")
     return 0
 
@@ -3317,20 +3315,34 @@ def run_self_test() -> int:
         if diff_res["affected_targets"] != ["src/demo.rs"]:
             failures.append(f"Expected affected_targets=['src/demo.rs'], got {diff_res['affected_targets']}")
 
-        # 5. negative check guards: >200 LOC, forbidden extension, System.IO, IO type, undefined, missing @target.
+        # 5. negative check guards: >200 LOC, forbidden extension, System.IO, IO type, undefined;
+        # missing @target emits [WARN] and still passes `check`.
         bad_file = specs / "BadSpec.hs"
         cases = [
             ("over_loc", "-- @target: src/demo.rs\nmodule BadSpec where\n" + ("\n" * 201)),
             ("ext_gadts", "{-# LANGUAGE GADTs #-}\n-- @target: src/demo.rs\nmodule BadSpec where\n"),
             ("impure_io", "-- @target: src/demo.rs\nmodule BadSpec where\nimport System.IO\n"),
             ("io_type", "-- @target: src/demo.rs\nmodule BadSpec where\nf :: IO ()\nf = undefined\n"),
-            ("missing_target", "-- @target: src/nope.rs\nmodule BadSpec where\n"),
         ]
         for label, body in cases:
             bad_file.write_text(body, encoding="utf-8")
             hits = audit_spec_file(root, bad_file)
             if not hits:
                 failures.append(f"Expected audit violation for {label}, got 0")
+        draft_src = (
+            "{-# LANGUAGE GHC2021 #-}\n"
+            "-- @target: src/nope.rs\n"
+            "module BadSpec (draftOnlyFn) where\n"
+            "import SpecPrelude (leaf)\n"
+            "draftOnlyFn :: Int -> Int\n"
+            'draftOnlyFn _ = leaf "Drafted function not yet in code"\n'
+        )
+        bad_file.write_text(draft_src, encoding="utf-8")
+        if cmd_check(root, specs, no_ghc=False) != 0:
+            failures.append("Expected missing @target + drafted function to PASS `check` with [WARN]")
+        t_warns = collect_target_warnings(root, specs)
+        if not any("src/nope.rs" in w for w in t_warns):
+            failures.append(f"Expected missing @target warning for src/nope.rs, got {t_warns}")
         bad_file.unlink()
 
         # 6. Outline.main validation + ordering + build + run (no Main.main collision).
@@ -3542,6 +3554,14 @@ def run_self_test() -> int:
             failures.append("Expected repeated `resolve` to pass idempotently")
         if (all_specs / "Outline.hs").read_text(encoding="utf-8") != outline_after_ext:
             failures.append("Expected repeated `resolve` to keep Outline.hs identical")
+
+        # Deleting an unwanted spec file must not break Outline.hs or `check`.
+        tool_spec = all_specs / "GhCli" / "ToolCmd.hs"
+        tool_spec.unlink()
+        if cmd_check(all_root, all_specs, no_ghc=False) != 0:
+            failures.append("Expected `check` to pass after deleting an unwanted spec file")
+        if cmd_resolve(all_root, all_specs) != 0 or not tool_spec.is_file():
+            failures.append("Expected `resolve` to cleanly restore deleted spec when user chooses to sync")
 
         # Verify legacy flat spec with step* stub migrates cleanly to clean hierarchical module.
         new_menu_spec = all_specs / "GhApp" / "Menu.hs"
