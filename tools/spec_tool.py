@@ -990,7 +990,12 @@ def _ext_parse_hs(root: pathlib.Path, fp: pathlib.Path, used_mods: Set[str]) -> 
     raw_text = fp.read_text(encoding="utf-8", errors="ignore")
     lines = [ln.split("--", 1)[0].rstrip() for ln in raw_text.splitlines() if not ln.lstrip().startswith("#")]
     stem = fp.stem
-    prefix = "App" if "/dlv-app/" in rel or "/src/App/" in rel else ""
+    if "/dlv-app/" in rel or "/src/App/" in rel:
+        prefix = "App"
+    elif "/dlv-cli/" in rel or "-cli/" in rel:
+        prefix = "Cli"
+    else:
+        prefix = ""
     hs_module = _ext_unique_module(f"{prefix}{stem}Spec", used_mods)
     types: List[_ExtType] = []
     raw_fns: List[Tuple[str, str]] = []
@@ -1194,33 +1199,69 @@ def _ext_discover_sources(root: pathlib.Path, scope: str, explicit_files: Sequen
             out.append(p)
         return out
     files: List[pathlib.Path] = []
+    seen: Set[pathlib.Path] = set()
+
+    def _push(fp: pathlib.Path) -> None:
+        rp = fp.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            files.append(fp)
+
     # Rust layout (`GoldenHammer`).
     rs_dom = root / "crates" / "gh_domain" / "src"
     if not rs_dom.is_dir() and (root / "crates").is_dir():
         cands = sorted(p / "src" for p in (root / "crates").iterdir() if "domain" in p.name and (p / "src").is_dir())
         if cands:
             rs_dom = cands[0]
-    if rs_dom.is_dir():
-        files.extend(p for p in sorted(rs_dom.glob("*.rs")) if p.name != "lib.rs")
-        if scope == "game" and (root / "crates").is_dir():
+    if rs_dom.is_dir() or (scope == "all" and (root / "crates").is_dir()):
+        if rs_dom.is_dir():
+            for p in sorted(rs_dom.glob("*.rs")):
+                if p.name != "lib.rs":
+                    _push(p)
+        if scope in ("game", "all") and (root / "crates").is_dir():
             for app_dir in sorted(p / "src" for p in (root / "crates").iterdir() if "app" in p.name and (p / "src").is_dir()):
-                files.extend(p for p in sorted(app_dir.glob("*.rs")) if p.name != "main.rs")
-        return files
+                for p in sorted(app_dir.glob("*.rs")):
+                    if p.name not in ("lib.rs", "main.rs"):
+                        _push(p)
+        if scope == "all" and (root / "crates").is_dir():
+            for other_dir in sorted(p / "src" for p in (root / "crates").iterdir() if (p / "src").is_dir()):
+                for p in sorted(other_dir.glob("*.rs")):
+                    if p.name not in ("lib.rs", "main.rs"):
+                        _push(p)
+        if files:
+            return files
     # Haskell layout (`dino-lancer-v`).
     hs_dom = root / "packages" / "dlv-domain" / "src" / "DLV" / "Domain"
     if hs_dom.is_dir():
-        files.extend(sorted(hs_dom.glob("*.hs")))
-        if scope == "game":
+        for p in sorted(hs_dom.glob("*.hs")):
+            _push(p)
+        if scope in ("game", "all"):
             hs_app = root / "packages" / "dlv-app" / "src" / "App"
             if hs_app.is_dir():
-                files.extend(sorted(hs_app.glob("*.hs")))
+                for p in sorted(hs_app.glob("*.hs")):
+                    _push(p)
+        if scope == "all" and (root / "packages").is_dir():
+            for pkg_src in sorted(p / "src" for p in (root / "packages").iterdir() if (p / "src").is_dir()):
+                for p in sorted(pkg_src.rglob("*.hs")):
+                    rel_p = p.relative_to(root).as_posix()
+                    if p.name != "Main.hs" and rel_p != "packages/dlv-domain/src/DLV/Domain.hs":
+                        _push(p)
         return files
     if (root / "packages").is_dir():
         for dom_src in sorted(p / "src" for p in (root / "packages").iterdir() if "domain" in p.name and (p / "src").is_dir()):
-            files.extend(sorted(dom_src.rglob("*.hs")))
-        if scope == "game":
+            for p in sorted(dom_src.rglob("*.hs")):
+                if p.name != "Main.hs":
+                    _push(p)
+        if scope in ("game", "all"):
             for app_src in sorted(p / "src" for p in (root / "packages").iterdir() if "app" in p.name and (p / "src").is_dir()):
-                files.extend(sorted(app_src.rglob("*.hs")))
+                for p in sorted(app_src.rglob("*.hs")):
+                    if p.name != "Main.hs":
+                        _push(p)
+        if scope == "all":
+            for pkg_src in sorted(p / "src" for p in (root / "packages").iterdir() if (p / "src").is_dir()):
+                for p in sorted(pkg_src.rglob("*.hs")):
+                    if p.name != "Main.hs":
+                        _push(p)
     return files
 
 
@@ -1620,7 +1661,7 @@ def _cg_build_graph(
             for sib in sorted(parent.glob(f"*{tf.suffix}")):
                 _add(sib)
     try:
-        for disc in _ext_discover_sources(root, scope="game", explicit_files=()):
+        for disc in _ext_discover_sources(root, scope="all", explicit_files=()):
             _add(disc)
     except Exception:
         pass
@@ -1799,7 +1840,7 @@ def _render_verbose_outline_text(
 def cmd_resolve(
     root: pathlib.Path,
     spec_dir: pathlib.Path,
-    scope: str = "domain",
+    scope: str = "all",
     dry_run: bool = False,
     verbose: bool = False,
     verify: bool = False,
@@ -1980,7 +2021,7 @@ def cmd_resolve(
 def cmd_extract(
     root: pathlib.Path,
     out_dir: pathlib.Path,
-    scope: str = "domain",
+    scope: str = "all",
     explicit_files: Sequence[str] = (),
     force: bool = False,
     verify: bool = False,
@@ -2895,12 +2936,46 @@ def run_self_test() -> int:
         if cmd_resolve(res_root, res_specs, scope="domain") != 0:
             failures.append("Expected second idempotent `resolve` run to pass")
 
+        # 10. Default scope ("all") scans domain, app, and cli crates while excluding lib.rs/main.rs.
+        all_root = root / "all_scope_proj"
+        for crate_name, fname, body in (
+            ("gh_domain", "lib.rs", "pub mod rules;\n"),
+            ("gh_domain", "rules.rs", "pub fn rule_fn() {}\n"),
+            ("gh_app", "main.rs", "fn main() {}\n"),
+            ("gh_app", "menu.rs", "pub fn open_menu() {}\n"),
+            ("gh_cli", "main.rs", "fn main() {}\n"),
+            ("gh_cli", "tool_cmd.rs", "pub fn run_tool() {}\n"),
+        ):
+            d = all_root / "crates" / crate_name / "src"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / fname).write_text(body, encoding="utf-8")
+        dom_names = {p.name for p in _ext_discover_sources(all_root, scope="domain", explicit_files=())}
+        game_names = {p.name for p in _ext_discover_sources(all_root, scope="game", explicit_files=())}
+        all_names = {p.name for p in _ext_discover_sources(all_root, scope="all", explicit_files=())}
+        if dom_names != {"rules.rs"}:
+            failures.append(f"Expected domain scope to find only rules.rs, got {dom_names}")
+        if game_names != {"rules.rs", "menu.rs"}:
+            failures.append(f"Expected game scope to find rules.rs & menu.rs, got {game_names}")
+        if all_names != {"rules.rs", "menu.rs", "tool_cmd.rs"}:
+            failures.append(f"Expected all scope to find rules.rs, menu.rs, tool_cmd.rs, got {all_names}")
+        all_specs = all_root / DEFAULT_SPEC_DIR
+        if cmd_extract(all_root, all_specs, verify=True) != 0:
+            failures.append("Expected default-scope `extract --verify` to cover all crates and pass")
+        expected_specs = {"RulesSpec.hs", "AppMenuSpec.hs", "CliToolCmdSpec.hs", "Outline.hs", "SpecPrelude.hs"}
+        actual_specs = {p.name for p in all_specs.glob("*.hs")}
+        if actual_specs != expected_specs:
+            failures.append(f"Expected default extract specs {expected_specs}, got {actual_specs}")
+        if cmd_resolve(all_root, all_specs, verify=True) != 0:
+            failures.append("Expected default-scope `resolve --verify` to pass idempotently")
+        if {p.name for p in all_specs.glob("*.hs")} != expected_specs:
+            failures.append("Expected default resolve not to drop or duplicate specs")
+
     if failures:
         print("[spec-tool:SELFTEST-FAIL]")
         for f in failures:
             print("  " + f)
         return 1
-    print("[spec-tool:SELFTEST-PASS] checks=9 violations=0")
+    print("[spec-tool:SELFTEST-PASS] checks=10 violations=0")
     return 0
 
 
@@ -2940,7 +3015,7 @@ def main(
     p_anc.add_argument("--strict", action="store_true", help="Exit 1 on any missing anchor.")
 
     p_res = sub.add_parser("resolve", help="Zoom-preserving Code -> Spec drift sync.")
-    p_res.add_argument("--scope", choices=["domain", "game"], default="domain", help="Source scan scope.")
+    p_res.add_argument("--scope", choices=["all", "game", "domain"], default="all", help="Source scan scope (default: all).")
     p_res.add_argument("--dry-run", action="store_true", help="Preview drift actions without writing files.")
     p_res.add_argument(
         "--verbose",
@@ -2950,7 +3025,7 @@ def main(
     p_res.add_argument("--verify", action="store_true", help="Run check and check-anchors --strict after resolve.")
 
     p_ext = sub.add_parser("extract", help="Bootstrap spec_headers/*.hs from source code.")
-    p_ext.add_argument("--scope", choices=["domain", "game"], default="domain", help="Source scan scope.")
+    p_ext.add_argument("--scope", choices=["all", "game", "domain"], default="all", help="Source scan scope (default: all).")
     p_ext.add_argument("--files", nargs="*", default=[], help="Explicit source file paths instead of --scope.")
     p_ext.add_argument("--out-dir", type=str, default=None, help="Output directory (defaults to --spec-dir).")
     p_ext.add_argument("--force", action="store_true", help="Overwrite existing *.hs files in target dir.")
