@@ -1,6 +1,7 @@
 #version 450
 
-// 16-Step Radial Sun/Moon God-Rays Occlusion March (`Phase 7-E`).
+// 24-Step Radial Sun/Moon God-Rays Occlusion March (`StoneAge Ultra` Parity).
+// Uses IGN jitter, MAX_RAY_UV fade, exponential radial falloff, foreground ramp, and warm solar tint.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -16,6 +17,10 @@ layout(push_constant) uniform GodRaysPc {
 layout(set = 0, binding = 0) uniform sampler2D u_depth_rev_z;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_godrays_out;
 
+float ign_noise(vec2 px) {
+    return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 sz = ivec2(pc.size);
@@ -29,23 +34,42 @@ void main() {
     }
 
     vec2 uv = (vec2(px) + 0.5) / pc.size;
-    const int STEPS = 16;
-    vec2 delta = (uv - pc.sun_uv) * (clamp(pc.density, 0.05, 1.5) / float(STEPS));
-    vec2 curr = uv;
+    vec2 to_sun = uv - pc.sun_uv;
+    float dist_uv = length(to_sun);
+    const float MAX_RAY_UV = 0.78;
+    float ray_fade = 1.0 - smoothstep(MAX_RAY_UV * 0.55, MAX_RAY_UV, dist_uv);
+    if (ray_fade <= 0.001) {
+        imageStore(u_godrays_out, px, vec4(0.0));
+        return;
+    }
+
+    const int STEPS = 24;
+    float march_len = clamp(pc.density, 0.05, 1.5);
+    vec2 delta = to_sun * (march_len / float(STEPS));
+    float jitter = ign_noise(vec2(px));
+    vec2 curr = uv - delta * jitter;
+
+    float decay_k = clamp(pc.decay, 0.75, 0.99);
     float illum = 1.0;
     float accum = 0.0;
+    float w_norm = 0.0;
 
     for (int i = 0; i < STEPS; ++i) {
         curr -= delta;
         vec2 suv = clamp(curr, vec2(0.001), vec2(0.999));
         float d = texture(u_depth_rev_z, suv).r;
-        // Reversed-Z sky pixels have depth near 0.0.
-        float sky_mask = 1.0 - smoothstep(0.0, 0.002, d);
+        // 3-step foreground occlusion ramp (sky at rev-Z ~ 0.0, distant ridge partially transmits).
+        float sky_a = 1.0 - smoothstep(0.0, 0.0008, d);
+        float sky_b = 1.0 - smoothstep(0.0008, 0.004, d);
+        float sky_c = 1.0 - smoothstep(0.004, 0.012, d);
+        float sky_mask = sky_a * 0.60 + sky_b * 0.28 + sky_c * 0.12;
         accum += sky_mask * illum;
-        illum *= clamp(pc.decay, 0.75, 0.99);
+        w_norm += illum;
+        illum *= decay_k;
     }
 
-    float shaft = (accum / float(STEPS)) * pc.intensity;
-    vec3 col = vec3(1.0, 0.88, 0.65) * clamp(shaft, 0.0, 1.5);
+    float radial = exp(-dist_uv * 0.85) * ray_fade;
+    float shaft = (accum / max(w_norm, 1e-4)) * pc.intensity * radial;
+    vec3 col = vec3(1.0, 0.94, 0.82) * clamp(shaft, 0.0, 1.5);
     imageStore(u_godrays_out, px, vec4(col, 1.0));
 }

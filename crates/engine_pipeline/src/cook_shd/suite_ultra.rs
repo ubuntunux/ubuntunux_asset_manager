@@ -42,6 +42,8 @@ pub struct UltraRendererExtras {
     pub ssr_trace_ultra_cs: CompiledShader,
     pub ssgi_trace_ultra_cs: CompiledShader,
     pub ultra_aov_view_cs: CompiledShader,
+    pub ui_component_vs: CompiledShader,
+    pub ui_component_fs: CompiledShader,
 }
 
 fn compile_pair(
@@ -101,6 +103,8 @@ pub fn compile_ultra_renderer_extras(
         &common_dir,
         "slang/passes/shadow_depth_skinned.slang",
     )?;
+    let (ui_component_vs, ui_component_fs) =
+        compile_pair(shaders_dir, &common_dir, "slang/passes/ui_component.slang")?;
 
     Ok(UltraRendererExtras {
         gbuffer_skinned_vs,
@@ -137,5 +141,7 @@ pub fn compile_ultra_renderer_extras(
         ssr_trace_ultra_cs: compile_cs(shaders_dir, "glsl/lighting/ssr_trace_ultra.comp")?,
         ssgi_trace_ultra_cs: compile_cs(shaders_dir, "glsl/lighting/ssgi_trace_ultra.comp")?,
         ultra_aov_view_cs: compile_cs(shaders_dir, "glsl/postfx/ultra_aov_view.comp")?,
+        ui_component_vs,
+        ui_component_fs,
     })
 }

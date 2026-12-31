@@ -1,11 +1,15 @@
 #version 450
 
 // StoneAge Ultra Linear-HDR Deferred PBR Composite Compute Pass.
-// Evaluates: 4-Cascade CSM (2x2) with PCSS / PCF, Contact Shadow, 4-Light DPSM (4x2),
-// 3D Clustered point/spot light loop, Split-Sum BRDF LUT + roughness mip-LOD IBL,
-// GTAO Bent-Normal, SSR, 1-Bounce SSGI, Half-Lambert, Shadow Tint, Rim Light, Foliage SSS.
+// Evaluates: Burley diffuse, Half-Lambert squared, Turquin MS-GGX, Jimenez multi-bounce AO,
+// Lagarde specular occlusion, IBL_DIFF=1.45/IBL_SPEC=1.20, night-only moonlight,
+// 4-Cascade CSM (2x2) with PCSS / PCF, Contact Shadow, 4-Light DPSM (4x2, 8-tap rotated Poisson),
+// 3D Clustered point/spot light loop, GTAO Bent-Normal, SSR, 1-Bounce SSGI, Rim Light, Foliage SSS.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const float IBL_DIFF_SCALE = 1.45;
+const float IBL_SPEC_SCALE = 1.20;
 
 struct LightDataGpu {
     vec4 position_radius; // xyz = camera-relative position, w = radius
@@ -92,6 +96,24 @@ float geom_smith(float ndv, float ndl, float rough) {
     float r = rough + 1.0;
     float k = (r * r) / 8.0;
     return (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+}
+
+float burley_diffuse(float ndv, float ndl, float hdv, float rough) {
+    float fd90 = 0.5 + 2.0 * rough * hdv * hdv;
+    float fl = 1.0 + (fd90 - 1.0) * pow(clamp(1.0 - ndl, 0.0, 1.0), 5.0);
+    float fv = 1.0 + (fd90 - 1.0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+    return (fl * fv) / PI;
+}
+
+vec3 multi_bounce_ao(float ao, vec3 albedo) {
+    vec3 a =  2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c =  2.7552 * albedo + 0.6903;
+    return max(vec3(ao), ((ao * a + b) * ao + c) * ao);
+}
+
+float compute_specular_occlusion(float ndv, float ao, float rough) {
+    return clamp(pow(ndv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
 }
 
 float sample_csm_shadow(vec3 pos_cr, vec3 N, float linear_z, float ndl) {
@@ -184,13 +206,17 @@ float sample_dpsm_shadow(uint light_idx, vec3 pos_cr) {
     vec2 cmax = tile_min + vec2(0.248, 0.498);
     float cur_rev = (1.0 - clamp(len / rad, 0.0, 1.0)) + 0.02;
 
-    float lit = 0.0;
+    float ang = fract(sin(dot(vec2(gl_GlobalInvocationID.xy), vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    mat2 rot = mat2(ca, -sa, sa, ca);
     vec2 ts = vec2(0.0012, 0.0024);
-    lit += (cur_rev >= texture(u_dpsm_atlas, clamp(atlas_uv + vec2(-ts.x, -ts.y), cmin, cmax)).r) ? 1.0 : 0.0;
-    lit += (cur_rev >= texture(u_dpsm_atlas, clamp(atlas_uv + vec2( ts.x, -ts.y), cmin, cmax)).r) ? 1.0 : 0.0;
-    lit += (cur_rev >= texture(u_dpsm_atlas, clamp(atlas_uv + vec2(-ts.x,  ts.y), cmin, cmax)).r) ? 1.0 : 0.0;
-    lit += (cur_rev >= texture(u_dpsm_atlas, clamp(atlas_uv + vec2( ts.x,  ts.y), cmin, cmax)).r) ? 1.0 : 0.0;
-    return lit * 0.25;
+    float lit = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        vec2 suv = clamp(atlas_uv + (rot * POISSON_8[i]) * ts, cmin, cmax);
+        lit += (cur_rev >= texture(u_dpsm_atlas, suv).r) ? 1.0 : 0.0;
+    }
+    return lit * 0.125;
 }
 
 float contact_shadow_raymarch(vec3 pos_cr, vec3 sun_dir) {
@@ -215,7 +241,8 @@ float contact_shadow_raymarch(vec3 pos_cr, vec3 sun_dir) {
 vec3 eval_brdf(vec3 N, vec3 V, vec3 L, vec3 albedo, float rough, float metallic, vec3 rad, uint sid, float shadow_f) {
     float raw_ndl = dot(N, L);
     float ndl = max(raw_ndl, 0.0);
-    float diff_ndl = (u_lit.ultra_flags_1.x != 0u) ? pow(clamp(raw_ndl * 0.5 + 0.5, 0.0, 1.0), 1.35) : ndl;
+    float hl = raw_ndl * 0.5 + 0.5;
+    float diff_ndl = (u_lit.ultra_flags_1.x != 0u) ? (hl * hl) : ndl;
     float ndv = max(dot(N, V), 1e-4);
 
     if (sid == SHADING_STYLIZED_TOON) {
@@ -227,11 +254,17 @@ vec3 eval_brdf(vec3 N, vec3 V, vec3 L, vec3 albedo, float rough, float metallic,
 
     vec3 f0 = mix(vec3(0.04), albedo, metallic);
     vec3 H = normalize(V + L);
+    float hdv = max(dot(H, V), 0.0);
     float d = dist_ggx(max(dot(N, H), 0.0), rough);
     float g = geom_smith(ndv, max(ndl, 1e-4), rough);
-    vec3 f = fresnel_schlick(max(dot(H, V), 0.0), f0);
-    vec3 spec = (d * g * f) / max(4.0 * ndv * max(ndl, 1e-4), 1e-4);
+    vec3 f = fresnel_schlick(hdv, f0);
+    vec2 brdf_s = texture(u_brdf_lut, vec2(ndv, rough)).rg;
+    float e_ss = max(brdf_s.x + brdf_s.y, 0.05);
+    vec3 ms_comp = vec3(1.0) + f0 * (1.0 / e_ss - 1.0);
+    vec3 spec = (d * g * f * ms_comp) / max(4.0 * ndv * max(ndl, 1e-4), 1e-4);
+    float spec_vis = smoothstep(-0.25, 0.25, raw_ndl);
     vec3 kd = (vec3(1.0) - f) * (1.0 - metallic);
+    float diff_term = burley_diffuse(ndv, max(diff_ndl, 1e-4), hdv, rough);
 
     vec3 tint = (u_lit.ultra_flags_1.y != 0u)
         ? mix(vec3(0.24, 0.30, 0.48), vec3(1.0), shadow_f)
@@ -240,7 +273,7 @@ vec3 eval_brdf(vec3 N, vec3 V, vec3 L, vec3 albedo, float rough, float metallic,
     if (sid == SHADING_SUBSURFACE_FACE) {
         float wrap = max((raw_ndl + 0.48) / 1.48, 0.0);
         vec3 sss = vec3(0.95, 0.36, 0.24) * pow(clamp(1.0 - abs(raw_ndl), 0.0, 1.0), 2.4) * 0.30;
-        return ((kd * albedo / PI) * wrap * tint + sss * albedo + spec * ndl * 0.65 * shadow_f) * rad;
+        return ((kd * albedo / PI) * wrap * tint + sss * albedo + spec * ndl * 0.65 * spec_vis * shadow_f) * rad;
     }
     if (sid == SHADING_FOLIAGE) {
         vec3 trans = vec3(0.0);
@@ -248,9 +281,9 @@ vec3 eval_brdf(vec3 N, vec3 V, vec3 L, vec3 albedo, float rough, float metallic,
             float back = pow(clamp(dot(V, -L), 0.0, 1.0), 2.8) * 0.72;
             trans = albedo * vec3(0.90, 1.15, 0.42) * back;
         }
-        return ((kd * albedo / PI) * max(diff_ndl, abs(raw_ndl) * 0.55) * tint + spec * ndl * 0.4 * shadow_f + trans * mix(0.45, 1.0, shadow_f)) * rad;
+        return (kd * albedo * diff_term * max(diff_ndl, abs(raw_ndl) * 0.55) * tint + spec * ndl * 0.4 * spec_vis * shadow_f + trans * mix(0.45, 1.0, shadow_f)) * rad;
     }
-    return ((kd * albedo / PI) * diff_ndl * tint + spec * ndl * shadow_f) * rad;
+    return (kd * albedo * diff_term * diff_ndl * tint + spec * ndl * spec_vis * shadow_f) * rad;
 }
 
 void main() {
@@ -301,10 +334,14 @@ void main() {
     vec3 color = eval_brdf(N, V, sun_l, albedo, roughness, metallic,
                            u_lit.sun_color_exposure.rgb * u_lit.sun_dir_intensity.w, sid, sun_shadow);
 
-    // 2. Moon fill.
-    vec3 moon_l = normalize(u_lit.moon_dir_intensity.xyz);
-    color += eval_brdf(N, V, moon_l, albedo, roughness, metallic,
-                       u_lit.moon_color_ibl.rgb * u_lit.moon_dir_intensity.w, sid, 1.0);
+    // 2. Night-only moonlight fill (gated by sun elevation so daytime stays pure Forest Day).
+    float night_moon_mask = smoothstep(0.08, -0.10, sun_l.y);
+    if (night_moon_mask > 0.002) {
+        vec3 moon_l = normalize(u_lit.moon_dir_intensity.xyz);
+        float moon_up = smoothstep(-0.06, 0.12, moon_l.y);
+        color += eval_brdf(N, V, moon_l, albedo, roughness, metallic,
+                           u_lit.moon_color_ibl.rgb * u_lit.moon_dir_intensity.w * night_moon_mask * moon_up, sid, 1.0);
+    }
 
     // 3. 3D Clustered dynamic point/spot lights with DPSM shadows for top 4 lights.
     uvec3 cdims = max(u_lit.cluster_info.xyz, uvec3(1u));
@@ -347,13 +384,17 @@ void main() {
     float max_lod = max(u_lit.near_far_pad.z, 0.0);
     vec3 pref = textureLod(u_ibl_prefilter, refl_dir, roughness * max_lod).rgb;
     vec2 brdf = texture(u_brdf_lut, vec2(ndv, roughness)).rg;
-    vec3 env_diff = irr * albedo * kd_ibl;
-    vec3 env_spec = pref * (f0 * brdf.x + brdf.y);
+    vec3 ao_mb = multi_bounce_ao(ao, albedo);
+    float e_ibl = max(brdf.x + brdf.y, 0.05);
+    vec3 ms_ibl = vec3(1.0) + f0 * (1.0 / e_ibl - 1.0);
+    float spec_ao = compute_specular_occlusion(ndv, ao, roughness);
+    vec3 env_diff = irr * albedo * kd_ibl * IBL_DIFF_SCALE * ao_mb;
+    vec3 env_spec = pref * (f0 * brdf.x + brdf.y) * ms_ibl * IBL_SPEC_SCALE * spec_ao;
 
     // 5. Screen-space reflections & 1-bounce SSGI.
     env_spec = mix(env_spec, ssr.rgb, clamp(ssr.a * u_lit.gi_flags.y, 0.0, 1.0));
-    vec3 bounce = ssgi.rgb * albedo * clamp(u_lit.gi_flags.z, 0.0, 1.0) * 1.45;
-    color += (env_diff + env_spec) * u_lit.moon_color_ibl.w * ao + bounce;
+    vec3 bounce = ssgi.rgb * albedo * clamp(u_lit.gi_flags.z, 0.0, 1.0) * 1.45 * ao_mb;
+    color += (env_diff + env_spec) * u_lit.moon_color_ibl.w + bounce;
     color += albedo * emissive * 1.25;
 
     // 6. Optional Rim Light (StoneAge stylized lighting flag).

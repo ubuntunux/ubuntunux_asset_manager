@@ -24,11 +24,16 @@ void main() {
 
     vec3 acc_scatter = vec3(0.0);
     float trans = 1.0;
-    float prev_z = 0.0;
+    bool exp_slices = pc.pad0 > 0.0;
+    float near_m = exp_slices ? pc.pad0 : 0.0;
+    float far_m = exp_slices ? max(pc.far_m, near_m + 1.0) : max(pc.far_m, 20.0);
+    float prev_z = near_m;
 
     for (int z = 0; z < sz.z; ++z) {
         float next_n = float(z + 1) / float(sz.z);
-        float next_z = (next_n * next_n) * max(pc.far_m, 20.0);
+        float next_z = exp_slices
+            ? near_m * pow(far_m / near_m, next_n)
+            : (next_n * next_n) * far_m;
         float dz = max(next_z - prev_z, 0.05);
         prev_z = next_z;
 

@@ -1,6 +1,7 @@
 #version 450
 
-// HDR-Safe AMD FidelityFX RCAS Contrast-Adaptive Sharpening (`Phase 7-E`).
+// HDR-Safe AMD FidelityFX RCAS Contrast-Adaptive Sharpening (`StoneAge Ultra` Parity).
+// Compresses HDR c/(1+c), applies FSR_RCAS_LIMIT (0.1875) + luma noise suppression (nz), expands c/(1-c).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -13,6 +14,22 @@ layout(push_constant) uniform RcasPc {
 layout(set = 0, binding = 0) uniform sampler2D u_hdr_in;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_hdr_out;
 
+const float FSR_RCAS_LIMIT = 0.1875;
+
+float luma_rcas(vec3 c) {
+    return c.g + 0.5 * (c.r + c.b);
+}
+
+vec3 compress_hdr(vec3 c) {
+    vec3 p = max(c, vec3(0.0));
+    return p / (1.0 + p);
+}
+
+vec3 expand_hdr(vec3 c) {
+    vec3 s = clamp(c, vec3(0.0), vec3(0.996));
+    return s / max(1.0 - s, vec3(1e-4));
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 sz = ivec2(pc.size);
@@ -20,21 +37,39 @@ void main() {
         return;
     }
 
-    vec3 e = texelFetch(u_hdr_in, px, 0).rgb;
+    vec3 e_hdr = texelFetch(u_hdr_in, px, 0).rgb;
     if (pc.enabled < 0.5 || pc.sharpness <= 0.001) {
-        imageStore(u_hdr_out, px, vec4(e, 1.0));
+        imageStore(u_hdr_out, px, vec4(e_hdr, 1.0));
         return;
     }
 
-    vec3 b = texelFetch(u_hdr_in, clamp(px + ivec2(0, -1), ivec2(0), sz - 1), 0).rgb;
-    vec3 d = texelFetch(u_hdr_in, clamp(px + ivec2(-1, 0), ivec2(0), sz - 1), 0).rgb;
-    vec3 f = texelFetch(u_hdr_in, clamp(px + ivec2(1, 0), ivec2(0), sz - 1), 0).rgb;
-    vec3 h = texelFetch(u_hdr_in, clamp(px + ivec2(0, 1), ivec2(0), sz - 1), 0).rgb;
+    vec3 b = compress_hdr(texelFetch(u_hdr_in, clamp(px + ivec2( 0, -1), ivec2(0), sz - 1), 0).rgb);
+    vec3 d = compress_hdr(texelFetch(u_hdr_in, clamp(px + ivec2(-1,  0), ivec2(0), sz - 1), 0).rgb);
+    vec3 e = compress_hdr(e_hdr);
+    vec3 f = compress_hdr(texelFetch(u_hdr_in, clamp(px + ivec2( 1,  0), ivec2(0), sz - 1), 0).rgb);
+    vec3 h = compress_hdr(texelFetch(u_hdr_in, clamp(px + ivec2( 0,  1), ivec2(0), sz - 1), 0).rgb);
 
-    // HDR-safe local dynamic range bounds to prevent bright-ringing overshoot.
-    vec3 mn = min(min(b, d), min(f, min(h, e)));
-    vec3 mx = max(max(b, d), max(f, max(h, e)));
-    vec3 lap = e - 0.25 * (b + d + f + h);
-    vec3 out_col = clamp(e + lap * (clamp(pc.sharpness, 0.0, 1.0) * 1.45), mn, mx * 1.05);
-    imageStore(u_hdr_out, px, vec4(max(out_col, vec3(0.0)), 1.0));
+    float bL = luma_rcas(b);
+    float dL = luma_rcas(d);
+    float eL = luma_rcas(e);
+    float fL = luma_rcas(f);
+    float hL = luma_rcas(h);
+
+    // Luma noise suppression (`nz`) softens film grain/high-frequency shimmering before sharpening.
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    float rangeL = max(max(max(bL, dL), max(fL, hL)), eL) - min(min(min(bL, dL), min(fL, hL)), eL);
+    nz = clamp(abs(nz) / max(rangeL, 1e-4), 0.0, 1.0);
+    nz = -0.5 * nz + 1.0;
+
+    vec3 mn4 = min(min(b, d), min(f, h));
+    vec3 mx4 = max(max(b, d), max(f, h));
+    vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-4));
+    vec3 hitMax = (1.0 - max(mx4, e)) / max(4.0 * mn4 - 4.0, vec3(-1e-4));
+    vec3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = max(-FSR_RCAS_LIMIT, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0));
+    lobe *= clamp(pc.sharpness, 0.0, 1.0) * nz;
+
+    vec3 out_comp = (lobe * (b + d + f + h) + e) / max(4.0 * lobe + 1.0, 1e-4);
+    vec3 out_hdr = expand_hdr(clamp(out_comp, min(mn4, e), max(mx4, e)));
+    imageStore(u_hdr_out, px, vec4(max(out_hdr, vec3(0.0)), 1.0));
 }

@@ -1,8 +1,8 @@
 #version 450
 
-// Unified Tonemap & Color Grading Composite (`Phase 7-E`).
-// Merges HDR + Bloom + God-Rays, applies Auto-Exposure, selects AgX Punchy (0) or
-// ACES Filmic (1), samples 32^3 3D Color Grading LUT, and applies vignette -> sRGB rgba8.
+// Unified Tonemap & Color Grading Composite (StoneAge Ultra Parity).
+// Exact StoneAge AgX (6th-order polynomial + agxLookPunchy) and Stephen Hill ACES Filmic,
+// perceptual sRGB 32^3 Color Grading LUT lookup, and StoneAge quadratic vignetting.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -27,27 +27,77 @@ layout(set = 0, binding = 4, std430) readonly buffer ExposureState {
 } b_exp;
 layout(set = 0, binding = 5, rgba8) uniform writeonly image2D u_ldr_out;
 
-vec3 aces_filmic(vec3 x) {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+vec3 agxDefaultContrastApprox(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return + 15.5   * x4 * x2
+           - 40.14  * x4 * x
+           + 31.96  * x4
+           - 6.868  * x2 * x
+           + 0.4298 * x2
+           + 0.1191 * x
+           - 0.00232;
 }
 
-// Compact AgX Punchy approximation (distinct highlight roll-off & contrast vs ACES).
-vec3 agx_punchy(vec3 x) {
-    vec3 v = max(x, vec3(0.0));
-    // Soft AgX-like inset matrix mixing channels slightly for natural desaturation.
-    v = vec3(
-        dot(v, vec3(0.8424, 0.0784, 0.0792)),
-        dot(v, vec3(0.0423, 0.8785, 0.0792)),
-        dot(v, vec3(0.0423, 0.0784, 0.8793))
+vec3 agxLookPunchy(vec3 val) {
+    const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+    float luma = dot(val, lw);
+    val = pow(max(vec3(0.0), val), vec3(1.06));
+    const float sat = 1.22;
+    return max(vec3(0.0), luma + sat * (val - luma));
+}
+
+// Exact StoneAge AgX tonemapper: returns linear sRGB.
+vec3 agx_tonemap(vec3 hdr_color, float exposure) {
+    const mat3 agx_mat = mat3(
+        0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+        0.0784335999999992, 0.878468636469772, 0.0784336,
+        0.0792237451477643, 0.0791661274605434, 0.879142973793104
     );
-    v = clamp((log2(max(v, vec3(1e-5))) + 11.2) / 14.8, 0.0, 1.0);
-    // Punchy S-curve polynomial.
-    v = v * v * (3.0 - 2.0 * v);
-    v = pow(clamp(v, 0.0, 1.0), vec3(1.38));
-    // Gentle outset saturation boost, then convert display curve -> linear so line 79 encodes sRGB once.
-    float lum = dot(v, vec3(0.2126, 0.7152, 0.0722));
-    vec3 out_d = clamp(mix(vec3(lum), v, 1.28), 0.0, 1.0);
-    return pow(out_d, vec3(2.2));
+    const mat3 agx_mat_inv = mat3(
+         1.19687900512017,  -0.0528968517574562, -0.0529716355144438,
+        -0.0980208811401368, 1.15190312990417,   -0.0980434501171241,
+        -0.0990297440797205, -0.0989611768448433, 1.15107367264116
+    );
+    const float min_ev = -12.47393;
+    const float max_ev = 4.026069;
+
+    vec3 val = max(vec3(0.0), hdr_color * exposure);
+    val = agx_mat * val;
+    val = clamp(log2(max(val, vec3(1e-10))), min_ev, max_ev);
+    val = (val - min_ev) / (max_ev - min_ev);
+    val = agxDefaultContrastApprox(val);
+    val = agxLookPunchy(val);
+    val = agx_mat_inv * val;
+    return pow(clamp(val, vec3(0.0), vec3(1.0)), vec3(2.2));
+}
+
+// Exact StoneAge ACES Filmic tonemapper (Stephen Hill fit): returns linear sRGB.
+vec3 aces_filmic(vec3 hdr_color, float exposure) {
+    const mat3 aces_input = mat3(
+        0.59719, 0.07600, 0.02840,
+        0.35458, 0.90834, 0.13383,
+        0.04823, 0.01566, 0.83777
+    );
+    const mat3 aces_output = mat3(
+         1.60475, -0.10208, -0.00327,
+        -0.53108,  1.10813, -0.07276,
+        -0.07367, -0.00605,  1.07602
+    );
+
+    vec3 v = max(vec3(0.0), hdr_color * exposure * 0.6);
+    v = aces_input * v;
+    vec3 a = v * (v + 0.0245786) - 0.000090537;
+    vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
+    v = a / b;
+    v = aces_output * v;
+    return clamp(v, vec3(0.0), vec3(1.0));
+}
+
+// StoneAge quadratic vignetting (outer_value = 0.85 when vignette_strength = 0.15).
+float stoneage_vignette(vec2 uv, float inner_value, float outer_value) {
+    float f = smoothstep(0.0, 1.0, length(uv - vec2(0.5)));
+    return mix(inner_value, outer_value, f * f);
 }
 
 void main() {
@@ -62,21 +112,25 @@ void main() {
     vec3 bloom = texture(u_bloom, uv).rgb * pc.exposure_params.y;
     vec3 rays = texture(u_godrays, uv).rgb * pc.exposure_params.z;
 
-    float exp_val = pc.exposure_params.x * ((pc.use_auto_exposure > 0u) ? b_exp.adapted_exposure : 1.0);
-    vec3 combined = (hdr + bloom + rays) * max(exp_val, 0.05);
+    float base_exp = (pc.exposure_params.x > 0.0) ? pc.exposure_params.x : 0.90;
+    float exp_val = base_exp * ((pc.use_auto_exposure > 0u) ? b_exp.adapted_exposure : 1.0);
+    vec3 combined = max(hdr + bloom + rays, vec3(0.0));
 
-    vec3 mapped = (pc.tonemap_op == 0u) ? agx_punchy(combined) : aces_filmic(combined);
+    vec3 mapped = (pc.tonemap_op == 0u)
+        ? agx_tonemap(combined, max(exp_val, 0.05))
+        : aces_filmic(combined, max(exp_val, 0.05));
 
-    // 32^3 Color Grading LUT (half-texel centered).
+    // Perceptual sRGB-space 32^3 Color Grading LUT lookup (matching StoneAge ApplyColorGradingLUT).
     if (pc.exposure_params.w > 0.001) {
-        vec3 lut_uv = mapped * (31.0 / 32.0) + (0.5 / 32.0);
-        vec3 graded = texture(u_grade_lut, lut_uv).rgb;
-        mapped = mix(mapped, clamp(graded, 0.0, 1.0), clamp(pc.exposure_params.w, 0.0, 1.0));
+        vec3 srgb_in = pow(clamp(mapped, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+        vec3 lut_uv = srgb_in * (31.0 / 32.0) + (0.5 / 32.0);
+        vec3 graded_srgb = texture(u_grade_lut, lut_uv).rgb;
+        vec3 graded_linear = pow(clamp(graded_srgb, vec3(0.0), vec3(1.0)), vec3(2.2));
+        mapped = mix(mapped, graded_linear, clamp(pc.exposure_params.w, 0.0, 1.0));
     }
 
-    // Vignette.
-    vec2 centered = uv * 2.0 - 1.0;
-    float vig = 1.0 - clamp(dot(centered, centered) * pc.vignette_strength * 0.45, 0.0, 0.65);
-    vec3 srgb = pow(clamp(mapped * vig, 0.0, 1.0), vec3(1.0 / 2.2));
+    float outer_vig = 1.0 - clamp(pc.vignette_strength, 0.0, 0.65);
+    float vig = stoneage_vignette(uv, 1.0, outer_vig);
+    vec3 srgb = pow(clamp(mapped * vig, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
     imageStore(u_ldr_out, px, vec4(srgb, 1.0));
 }

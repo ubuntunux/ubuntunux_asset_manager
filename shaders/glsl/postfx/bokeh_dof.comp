@@ -1,7 +1,8 @@
 #version 450
 
-// Reversed-Z Physical Bokeh Depth of Field (`Phase 7-E`).
-// 12-tap Vogel-disk scatter with center-weighted autofocus or manual focus override.
+// Reversed-Z Physical Bokeh Depth of Field (`StoneAge Ultra` Parity).
+// 12-tap Vogel-disk scatter with IGN rotation, 5-tap center autofocus (3..45m),
+// linear-depth near/far CoC, foreground silhouette bleed rejection, and Karis highlight weighting.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -17,6 +18,57 @@ layout(set = 0, binding = 0) uniform sampler2D u_hdr_in;
 layout(set = 0, binding = 1) uniform sampler2D u_depth_rev_z;
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_hdr_out;
 
+const float NEAR_M = 0.1;
+const float FAR_M = 200000.0;
+
+float linearize_rev_z(float d) {
+    return (NEAR_M * FAR_M) / max(NEAR_M + clamp(d, 0.0, 1.0) * (FAR_M - NEAR_M), 1e-4);
+}
+
+float ign_noise(vec2 px) {
+    return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float eval_signed_coc(float lin_z, float focus_m, float scale) {
+    if (lin_z >= focus_m) {
+        float far_t = (lin_z - focus_m) / max(focus_m * 1.85 + 24.0, 1.0);
+        return clamp(far_t * scale, 0.0, 1.0);
+    }
+    float near_t = (focus_m - lin_z) / max(focus_m * 0.65, 1.0);
+    return clamp(near_t * scale * 0.75, 0.0, 1.0);
+}
+
+float resolve_focus_distance_m() {
+    if (pc.focus_depth_rev_z > 1e-5) {
+        return clamp(linearize_rev_z(pc.focus_depth_rev_z), 3.0, 45.0);
+    }
+    const vec2 offsets[5] = vec2[5](
+        vec2(0.0, 0.0),
+        vec2(-0.04, -0.03),
+        vec2( 0.04, -0.03),
+        vec2(-0.04,  0.03),
+        vec2( 0.04,  0.03)
+    );
+    float sum = 0.0;
+    float cnt = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        float sd = texture(u_depth_rev_z, vec2(0.5, 0.5) + offsets[i]).r;
+        if (sd > 1e-5) {
+            float lz = linearize_rev_z(sd);
+            if (lz < 250.0) {
+                sum += lz;
+                cnt += 1.0;
+            }
+        }
+    }
+    float af = (cnt > 0.0) ? (sum / cnt) : 16.0;
+    return clamp(af, 3.0, 45.0);
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 sz = ivec2(pc.size_inv.xy);
@@ -31,34 +83,46 @@ void main() {
         return;
     }
 
-    float focus_d = pc.focus_depth_rev_z;
-    if (focus_d <= 0.0) {
-        focus_d = texture(u_depth_rev_z, vec2(0.5, 0.5)).r;
+    float d0 = texelFetch(u_depth_rev_z, px, 0).r;
+    // Keep crisp sky/stars/clouds untouched by foreground/far defocus.
+    if (d0 <= 1e-5) {
+        imageStore(u_hdr_out, px, vec4(center, 1.0));
+        return;
     }
-    float d0 = texture(u_depth_rev_z, uv).r;
-    float coc = clamp(abs(d0 - focus_d) * pc.coc_scale, 0.0, 1.0);
-    float rad_px = coc * max(pc.max_radius_px, 1.0);
-    if (rad_px < 0.5) {
+
+    float focus_m = resolve_focus_distance_m();
+    float z0 = linearize_rev_z(d0);
+    float coc0 = eval_signed_coc(z0, focus_m, pc.coc_scale);
+    float rad_px = coc0 * max(pc.max_radius_px, 1.0);
+    if (rad_px < 0.45) {
         imageStore(u_hdr_out, px, vec4(center, 1.0));
         return;
     }
 
     const int TAPS = 12;
     const float GOLDEN = 2.39996323;
-    vec3 acc = center;
-    float w_sum = 1.0;
+    float rot = ign_noise(vec2(px)) * 6.2831853;
+    float cw = 1.0 / (1.0 + luma(center));
+    vec3 acc = center * cw;
+    float w_sum = cw;
 
     for (int i = 0; i < TAPS; ++i) {
         float r = sqrt((float(i) + 0.5) / float(TAPS)) * rad_px;
-        float theta = float(i) * GOLDEN;
+        float theta = float(i) * GOLDEN + rot;
         vec2 off = vec2(cos(theta), sin(theta)) * r * pc.size_inv.zw;
         vec2 suv = clamp(uv + off, vec2(0.001), vec2(0.999));
         float sd = texture(u_depth_rev_z, suv).r;
-        // Softly protect sharp foreground silhouettes from background bleeding.
-        float w = (sd > d0 + 0.03) ? 0.25 : 1.0;
-        acc += texture(u_hdr_in, suv).rgb * w;
+        float sz_m = (sd <= 1e-5) ? FAR_M : linearize_rev_z(sd);
+        float s_coc = (sd <= 1e-5) ? coc0 : eval_signed_coc(sz_m, focus_m, pc.coc_scale);
+        // Reject sharp foreground samples leaking into blurred background and vice versa.
+        float fg_guard = (sz_m < z0 * 0.92 && s_coc < coc0 * 0.5) ? 0.12 : 1.0;
+        float w_coc = clamp(s_coc / max(coc0, 0.05), 0.15, 1.0);
+        vec3 sc = texture(u_hdr_in, suv).rgb;
+        float karis = 1.0 / (1.0 + luma(sc));
+        float w = fg_guard * w_coc * karis;
+        acc += sc * w;
         w_sum += w;
     }
 
-    imageStore(u_hdr_out, px, vec4(acc / w_sum, 1.0));
+    imageStore(u_hdr_out, px, vec4(acc / max(w_sum, 1e-4), 1.0));
 }

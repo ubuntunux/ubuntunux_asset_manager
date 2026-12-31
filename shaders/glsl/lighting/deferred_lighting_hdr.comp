@@ -2,12 +2,14 @@
 
 // Multi-Light Linear-HDR Deferred PBR Composite Pass (`StoneAge Ultra` Parity).
 // Evaluates:
-//   - 5 ShadingModelIds + Half-Lambert + Shadow Tint + Rim Light + Foliage SSS
+//   - Burley diffuse + Half-Lambert + Turquin MS-GGX direct & IBL + Jimenez multi-bounce AO
+//   - Lagarde specular occlusion + backlit specular suppression + analytic 1-bounce ground GI
+//   - Zenith shadow tint, grazing rim light, foliage SSS + auto matte green, character skin wrap
+//   - Night-only moonlight, wetness/puddles/rain ripples
 //   - 4-Cascade CSM with Blocker-Search PCSS + 16-tap Vogel Disk PCF + 8-step Contact Shadow
-//   - 8-light Dual-Paraboloid Point Light Shadows (DPSM)
+//   - 8-tap rotated Poisson DPSM point shadows (auto 4x512 or 8x256 atlas layout)
 //   - 3D Clustered Light Culling (16x9x24, up to 256 dynamic lights)
-//   - Multi-Mip Split-Sum GGX IBL (`u_ibl_prefilter` LOD + `u_brdf_lut`)
-//   - Temporal GTAO/Bent-Normal + SSR + 1-Bounce SSGI
+//   - 5-tap depth-aware bilateral denoise on GTAO, SSR, and 1-bounce SSGI
 //   - Underwater Ocean Caustics below `sea_level_y`
 // Outputs pure linear HDR to rgba16f (tonemapped once at end of PostFX chain).
 
@@ -23,6 +25,9 @@ const uint SHADING_SUBSURFACE_FACE = 1u;
 const uint SHADING_FOLIAGE = 2u;
 const uint SHADING_STYLIZED_TOON = 3u;
 const uint SHADING_UNLIT = 4u;
+
+const float IBL_DIFF_SCALE = 1.45;
+const float IBL_SPEC_SCALE = 1.20;
 
 struct LightDataGpu {
     vec4 position_radius; // xyz = camera-relative position, w = radius
@@ -81,11 +86,24 @@ layout(set = 0, binding = 17, std430) readonly buffer ClusterIndices {
 } b_ci;
 
 layout(set = 0, binding = 18) uniform UltraLightParams {
-    vec4 style_flags;    // x=half_lambert, y=shadow_tint, z=rim_light, w=foliage_sss
-    vec4 ocean_caustics; // x=enable_caustics, y=sea_level_y, z=time_sec, w=cam_world_y
-    vec4 cluster_z;      // x=near, y=far, z=max_ibl_mip, w=gi_mask
-    vec4 cam_world_pos;  // xyz=cam world pos, w=pad
+    vec4 style_flags;       // x=half_lambert, y=shadow_tint, z=rim_light, w=foliage_sss
+    vec4 ocean_caustics;    // x=enable_caustics, y=sea_level_y, z=time_sec, w=cam_world_y
+    vec4 cluster_z;         // x=near, y=far, z=max_ibl_mip, w=gi_mask
+    vec4 cam_world_pos;     // xyz=cam world pos, w=pad
+    vec4 weather_params;    // x=wetness, y=rain_intensity, z=wind_strength, w=moon_phase
+    vec4 ground_bounce_sky; // rgb=ground_bounce_albedo, w=eclipse_totality
 } u_up;
+
+const vec2 POISSON_8[8] = vec2[8](
+    vec2(-0.7071,  0.7071),
+    vec2(-0.0000, -0.8750),
+    vec2( 0.5303,  0.5303),
+    vec2(-0.6250, -0.0000),
+    vec2( 0.3536, -0.3536),
+    vec2(-0.3536,  0.3536),
+    vec2( 0.8750,  0.0000),
+    vec2( 0.0000,  0.5000)
+);
 
 vec3 reconstruct_cam_rel(vec2 uv, float depth_rev_z) {
     vec4 clip = vec4(uv * 2.0 - 1.0, depth_rev_z, 1.0);
@@ -97,6 +115,12 @@ float ign_noise(vec2 px) {
     return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
 }
 
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
+}
+
 vec2 vogel_disk(int i, int n, float phi) {
     float r = sqrt((float(i) + 0.5) / float(n));
     float theta = float(i) * 2.3999632 + phi;
@@ -104,11 +128,15 @@ vec2 vogel_disk(int i, int n, float phi) {
 }
 
 vec3 fresnel_schlick(float cos_theta, vec3 f0) {
-    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    float x = clamp(1.0 - cos_theta, 0.0, 1.0);
+    float x2 = x * x;
+    return f0 + (1.0 - f0) * (x2 * x2 * x);
 }
 
 vec3 fresnel_schlick_roughness(float cos_theta, vec3 f0, float rough) {
-    return f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    float x = clamp(1.0 - cos_theta, 0.0, 1.0);
+    float x2 = x * x;
+    return f0 + (max(vec3(1.0 - rough), f0) - f0) * (x2 * x2 * x);
 }
 
 float dist_ggx(float ndh, float rough) {
@@ -122,6 +150,68 @@ float geom_smith(float ndv, float ndl, float rough) {
     float r = rough + 1.0;
     float k = (r * r) / 8.0;
     return (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+}
+
+float burley_diffuse(float ndv, float ndl, float hdv, float rough) {
+    float fd90 = 0.5 + 2.0 * rough * hdv * hdv;
+    float fl = 1.0 + (fd90 - 1.0) * pow(clamp(1.0 - ndl, 0.0, 1.0), 5.0);
+    float fv = 1.0 + (fd90 - 1.0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+    return (fl * fv) / PI;
+}
+
+// Jimenez multi-bounce AO prevents overly dark concave crevices on saturated albedos.
+vec3 multi_bounce_ao(float ao, vec3 albedo) {
+    vec3 a =  2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c =  2.7552 * albedo + 0.6903;
+    return max(vec3(ao), ((ao * a + b) * ao + c) * ao);
+}
+
+// Lagarde physically motivated specular occlusion.
+float compute_specular_occlusion(float ndv, float ao, float rough) {
+    return clamp(pow(ndv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
+// 5-tap depth-aware bilateral cross filter to stabilize GTAO/SSR/SSGI.
+vec4 bilateral_sample_5(sampler2D tex, ivec2 px, ivec2 sz, float center_d) {
+    const ivec2 offs[4] = ivec2[4](
+        ivec2(-1,  0),
+        ivec2( 1,  0),
+        ivec2( 0, -1),
+        ivec2( 0,  1)
+    );
+    vec4 acc = texelFetch(tex, px, 0) * 2.0;
+    float w_sum = 2.0;
+    float d_scale = max(center_d * 0.14, 0.0006);
+    for (int i = 0; i < 4; ++i) {
+        ivec2 sp = clamp(px + offs[i], ivec2(0), sz - 1);
+        float sd = texelFetch(u_depth, sp, 0).r;
+        float w = exp(-abs(sd - center_d) / d_scale);
+        acc += texelFetch(tex, sp, 0) * w;
+        w_sum += w;
+    }
+    return acc / max(w_sum, 1e-4);
+}
+
+// Procedural rain ripples on upward-facing wet surfaces.
+vec3 apply_rain_ripples(vec3 N, vec3 wp, float rain_int, float time_s) {
+    if (rain_int <= 0.02 || N.y < 0.72) {
+        return N;
+    }
+    vec2 uv = wp.xz * 1.15;
+    vec2 cell = floor(uv);
+    vec2 local = fract(uv) - 0.5;
+    float rnd = hash21(cell);
+    float phase = fract(time_s * 1.15 + rnd);
+    vec2 c_off = (vec2(hash21(cell + 17.3), hash21(cell + 43.7)) - 0.5) * 0.4;
+    vec2 dvec = local - c_off;
+    float dist = length(dvec);
+    float wave = sin((dist - phase * 0.45) * 58.0)
+        * smoothstep(0.45, 0.0, dist)
+        * (1.0 - phase)
+        * smoothstep(0.0, 0.08, dist);
+    vec2 grad = (dist > 1e-4 ? dvec / dist : vec2(0.0)) * wave * rain_int * 0.18 * smoothstep(0.72, 0.96, N.y);
+    return normalize(vec3(N.x + grad.x, N.y, N.z + grad.y));
 }
 
 float sample_csm_layer(int cascade, vec3 pos_cr, vec3 N, vec2 px) {
@@ -140,7 +230,6 @@ float sample_csm_layer(int cascade, vec3 pos_cr, vec3 N, vec2 px) {
     float filter_rad = 1.6 / 2048.0;
 
     if (u_shd.shadow_flags.y > 0u) {
-        // 8-tap blocker search for PCSS contact-hardening penumbra.
         float blocker_sum = 0.0;
         float blocker_cnt = 0.0;
         float search_r = 6.0 / 2048.0;
@@ -190,7 +279,7 @@ float eval_csm_shadow(vec3 pos_cr, vec3 N, float view_dist, vec2 px) {
     return s;
 }
 
-float eval_dpsm_shadow(uint light_idx, vec3 pos_cr, vec3 light_pos, float rad) {
+float eval_dpsm_shadow(uint light_idx, vec3 pos_cr, vec3 light_pos, float rad, vec2 px) {
     if (light_idx >= u_shd.shadow_flags.z) return 1.0;
     vec3 lv = pos_cr - light_pos;
     float d = length(lv);
@@ -201,20 +290,33 @@ float eval_dpsm_shadow(uint light_idx, vec3 pos_cr, vec3 light_pos, float rad) {
     vec2 puv = (dir.xy / (1.0 + z_h)) * 0.5 + 0.5;
     if (puv.x < 0.01 || puv.x > 0.99 || puv.y < 0.01 || puv.y > 0.99) return 1.0;
 
-    // Atlas is 2048x512: 8 tiles horizontally, 2 hemispheres vertically.
-    float tile_x = (float(light_idx) + puv.x) / 8.0;
-    float tile_y = ((front ? 0.0 : 1.0) + puv.y) / 2.0;
+    // Auto-adapt to either StoneAge 4x512 (aspect 2.0) or legacy 8x256 (aspect 4.0) atlas.
+    vec2 atlas_sz = max(vec2(textureSize(u_dpsm_shadow, 0)), vec2(1.0));
+    float tile_cols = (atlas_sz.x / atlas_sz.y < 3.0) ? 4.0 : 8.0;
+    if (float(light_idx) >= tile_cols) return 1.0;
+
+    float tile_x = (float(light_idx) + puv.x) / tile_cols;
+    float tile_y = ((front ? 0.0 : 1.0) + puv.y) * 0.5;
     vec2 auv = vec2(tile_x, tile_y);
-    float lin_d = d / max(rad, 0.1) - 0.028;
+    float lin_d = d / max(rad, 0.1) - 0.024;
+
+    float ang = ign_noise(px) * 6.2831853;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    mat2 rot = mat2(ca, -sa, sa, ca);
+    vec2 texel = (1.0 / atlas_sz) * 1.8;
+
+    float min_x = float(light_idx) / tile_cols + 0.5 / atlas_sz.x;
+    float max_x = float(light_idx + 1u) / tile_cols - 0.5 / atlas_sz.x;
+    float min_y = (front ? 0.0 : 0.5) + 0.5 / atlas_sz.y;
+    float max_y = (front ? 0.5 : 1.0) - 0.5 / atlas_sz.y;
 
     float vis = 0.0;
-    vec2 eps = vec2(1.0 / 2048.0, 1.0 / 512.0);
-    vis += (lin_d <= texture(u_dpsm_shadow, auv).r) ? 1.0 : 0.0;
-    vis += (lin_d <= texture(u_dpsm_shadow, auv + vec2(eps.x, 0.0)).r) ? 1.0 : 0.0;
-    vis += (lin_d <= texture(u_dpsm_shadow, auv - vec2(eps.x, 0.0)).r) ? 1.0 : 0.0;
-    vis += (lin_d <= texture(u_dpsm_shadow, auv + vec2(0.0, eps.y)).r) ? 1.0 : 0.0;
-    vis += (lin_d <= texture(u_dpsm_shadow, auv - vec2(0.0, eps.y)).r) ? 1.0 : 0.0;
-    return vis * 0.2;
+    for (int i = 0; i < 8; ++i) {
+        vec2 suv = clamp(auv + (rot * POISSON_8[i]) * texel, vec2(min_x, min_y), vec2(max_x, max_y));
+        vis += (lin_d <= texture(u_dpsm_shadow, suv).r) ? 1.0 : 0.0;
+    }
+    return vis * 0.125;
 }
 
 float contact_shadow_raymarch(vec3 pos_cr, vec3 sun_dir) {
@@ -238,15 +340,27 @@ float eval_caustics(vec3 wp, float time_s) {
     vec2 p2 = wp.xz * 0.85 - vec2(time_s * 0.18, time_s * 0.25);
     float c1 = abs(sin(p1.x + sin(p1.y * 1.4)) * cos(p1.y + cos(p1.x * 1.2)));
     float c2 = abs(sin(p2.x - cos(p2.y * 1.6)) * cos(p2.y + sin(p2.x * 1.3)));
-    float v = pow(clamp(1.0 - min(c1, c2), 0.0, 1.0), 4.0);
-    return v;
+    return pow(clamp(1.0 - min(c1, c2), 0.0, 1.0), 4.0);
 }
 
-vec3 eval_brdf(vec3 N, vec3 V, vec3 L, vec3 albedo, float rough, float metallic, vec3 radiance, uint sid) {
+vec3 eval_brdf(
+    vec3 N,
+    vec3 V,
+    vec3 L,
+    vec3 albedo,
+    float rough,
+    float metallic,
+    vec3 radiance,
+    uint sid,
+    bool auto_matte_foliage
+) {
     float raw_ndl = dot(N, L);
-    float ndl = max(raw_ndl, 0.0);
-    if (u_up.style_flags.x > 0.5 && sid == SHADING_DEFAULT_LIT) {
-        ndl = pow(raw_ndl * 0.5 + 0.5, 1.65);
+    float ndl_clamped = max(raw_ndl, 0.0);
+    float ndl_diff = ndl_clamped;
+    if (u_up.style_flags.x > 0.5 && (sid == SHADING_DEFAULT_LIT || sid == SHADING_FOLIAGE)) {
+        // StoneAge Half-Lambert squared wrap for soft outdoor shadow transitions.
+        float hl = raw_ndl * 0.5 + 0.5;
+        ndl_diff = hl * hl;
     }
     float ndv = max(dot(N, V), 1e-4);
 
@@ -262,21 +376,31 @@ vec3 eval_brdf(vec3 N, vec3 V, vec3 L, vec3 albedo, float rough, float metallic,
     float ndh = max(dot(N, H), 0.0);
     float hdv = max(dot(H, V), 0.0);
     vec3 f = fresnel_schlick(hdv, f0);
-    vec3 spec = (dist_ggx(ndh, rough) * geom_smith(ndv, max(ndl, 1e-4), rough) * f) / max(4.0 * ndv * max(ndl, 1e-4), 1e-4);
+    vec2 brdf_s = texture(u_brdf_lut, vec2(ndv, rough)).rg;
+    // Turquin multi-scattering GGX energy compensation prevents rough metals from darkening.
+    float e_ss = max(brdf_s.x + brdf_s.y, 0.05);
+    vec3 ms_comp = vec3(1.0) + f0 * (1.0 / e_ss - 1.0);
+    vec3 spec = (dist_ggx(ndh, rough) * geom_smith(ndv, max(ndl_clamped, 1e-4), rough) * f * ms_comp)
+        / max(4.0 * ndv * max(ndl_clamped, 1e-4), 1e-4);
+    // Backlit specular suppression prevents harsh grazing glare on shadowed undersides.
+    float spec_vis = smoothstep(-0.25, 0.25, raw_ndl);
     vec3 kd = (vec3(1.0) - f) * (1.0 - metallic);
+    float diff_term = burley_diffuse(ndv, max(ndl_diff, 1e-4), hdv, rough);
 
     if (sid == SHADING_SUBSURFACE_FACE) {
-        float wrap = max((raw_ndl + 0.48) / 1.48, 0.0);
-        vec3 sss = vec3(0.95, 0.36, 0.24) * pow(clamp(1.0 - abs(raw_ndl), 0.0, 1.0), 2.3) * 0.34;
-        return ((kd * albedo / PI) * wrap + sss * albedo + spec * max(raw_ndl, 0.0) * 0.65) * radiance;
+        float wrap = clamp((raw_ndl + 0.50) / 1.50, 0.0, 1.0);
+        vec3 sss = vec3(0.96, 0.36, 0.22) * pow(clamp(1.0 - abs(raw_ndl), 0.0, 1.0), 2.2) * 0.38;
+        return ((kd * albedo / PI) * wrap + sss * albedo + spec * ndl_clamped * 0.55 * spec_vis) * radiance;
     }
-    if (sid == SHADING_FOLIAGE) {
-        float sss_k = (u_up.style_flags.w > 0.5) ? 0.72 : 0.25;
+    if (sid == SHADING_FOLIAGE || auto_matte_foliage) {
+        float sss_k = (u_up.style_flags.w > 0.5) ? 0.78 : 0.28;
         float back = pow(clamp(dot(V, -L), 0.0, 1.0), 2.6) * sss_k;
-        vec3 trans = albedo * vec3(0.85, 1.12, 0.38) * back;
-        return ((kd * albedo / PI) * max(abs(raw_ndl) * 0.65, max(raw_ndl, 0.0)) + spec * max(raw_ndl, 0.0) * 0.4 + trans) * radiance;
+        vec3 trans = albedo * vec3(0.88, 1.15, 0.38) * back;
+        float fol_diff = max(ndl_diff * 0.85, max(abs(raw_ndl) * 0.55, ndl_clamped));
+        float fol_spec_scale = auto_matte_foliage ? 0.22 : 0.38;
+        return (kd * albedo * diff_term * fol_diff + spec * ndl_clamped * fol_spec_scale * spec_vis + trans) * radiance;
     }
-    return ((kd * albedo / PI) + spec) * radiance * ndl;
+    return (kd * albedo * diff_term * ndl_diff + spec * ndl_clamped * spec_vis) * radiance;
 }
 
 void main() {
@@ -296,9 +420,10 @@ void main() {
     vec4 rt0 = texelFetch(u_rt0_albedo_em, px, 0);
     vec4 rt1 = texelFetch(u_rt1_material, px, 0);
     vec4 rt2 = texelFetch(u_rt2_normal_shading, px, 0);
-    vec4 gtao = texelFetch(u_gtao_bent, px, 0);
-    vec4 ssr = texelFetch(u_ssr, px, 0);
-    vec4 ssgi = texelFetch(u_ssgi, px, 0);
+    // 5-tap depth-aware bilateral denoise on GTAO, SSR, SSGI.
+    vec4 gtao = bilateral_sample_5(u_gtao_bent, px, sz, depth);
+    vec4 ssr = bilateral_sample_5(u_ssr, px, sz, depth);
+    vec4 ssgi = bilateral_sample_5(u_ssgi, px, sz, depth);
 
     vec3 albedo = rt0.rgb;
     float emissive = rt0.a / max(1.0 - rt0.a, 0.08);
@@ -311,8 +436,22 @@ void main() {
     float view_dist = length(pos_cr);
     vec3 wp = pos_cr + u_up.cam_world_pos.xyz;
     vec3 V = normalize(-pos_cr);
+
+    // Rain wetness darkens porous albedo, lowers roughness, and adds puddle ripples.
+    float wetness = clamp(u_up.weather_params.x, 0.0, 1.0);
+    float rain_int = clamp(u_up.weather_params.y, 0.0, 1.0);
+    if (wetness > 0.01 && sid != SHADING_UNLIT && sid != SHADING_SUBSURFACE_FACE) {
+        float up_mask = smoothstep(0.35, 0.90, N.y);
+        float puddle_n = hash21(floor(wp.xz * 0.45));
+        float puddle = smoothstep(0.45, 0.85, puddle_n + wetness * 0.45) * up_mask * wetness;
+        albedo *= mix(1.0, 0.62, wetness * (0.4 + 0.6 * up_mask) * (1.0 - metallic));
+        roughness = mix(roughness, 0.06, clamp(puddle * 0.92 + wetness * 0.35, 0.0, 0.92));
+        N = apply_rain_ripples(N, wp, rain_int * puddle, u_up.ocean_caustics.z);
+    }
+
     vec3 bent_n = normalize(gtao.xyz * 2.0 - 1.0);
-    float ao = mix(1.0, gtao.w, clamp(u_lit.gi_flags.x, 0.0, 1.0));
+    float ao = mix(1.0, clamp(gtao.w, 0.0, 1.0), clamp(u_lit.gi_flags.x, 0.0, 1.0));
+    vec3 ao_mb = multi_bounce_ao(ao, albedo);
 
     if (sid == SHADING_UNLIT) {
         vec3 hdr = albedo * (1.0 + emissive * 2.2);
@@ -320,21 +459,33 @@ void main() {
         return;
     }
 
+    // Auto matte-green foliage classification for untagged grass/bush/leaf surfaces.
+    bool auto_matte_foliage = (sid == SHADING_DEFAULT_LIT)
+        && (albedo.g > albedo.r * 1.18)
+        && (albedo.g > albedo.b * 1.18)
+        && (roughness > 0.55)
+        && (metallic < 0.15);
+
     vec3 sun_l = normalize(u_lit.sun_dir_intensity.xyz);
+    float day_factor = smoothstep(-0.12, 0.22, sun_l.y);
     float csm_vis = eval_csm_shadow(pos_cr, N, view_dist, vec2(px));
     float c_vis = contact_shadow_raymarch(pos_cr, sun_l);
     float sun_vis = min(csm_vis, c_vis);
 
-    vec3 color = eval_brdf(
-        N, V, sun_l, albedo, roughness, metallic,
-        u_lit.sun_color_exposure.rgb * u_lit.sun_dir_intensity.w * sun_vis,
-        sid
-    );
+    float eclipse_dim = mix(1.0, 0.06, clamp(u_up.ground_bounce_sky.w, 0.0, 1.0));
+    vec3 sun_rad = u_lit.sun_color_exposure.rgb * u_lit.sun_dir_intensity.w * sun_vis * eclipse_dim;
+    vec3 color = eval_brdf(N, V, sun_l, albedo, roughness, metallic, sun_rad, sid, auto_matte_foliage);
 
+    // Night-only moonlight: never inject blue moonlight fill during clear daytime.
+    float night_moon_mask = (1.0 - smoothstep(-0.08, 0.14, sun_l.y));
     vec3 moon_l = normalize(u_lit.moon_dir_intensity.xyz);
-    color += eval_brdf(N, V, moon_l, albedo, roughness, metallic, u_lit.moon_color_ibl.rgb * u_lit.moon_dir_intensity.w, sid);
+    float moon_up = smoothstep(-0.06, 0.12, moon_l.y);
+    if (night_moon_mask * moon_up > 0.002) {
+        vec3 moon_rad = u_lit.moon_color_ibl.rgb * u_lit.moon_dir_intensity.w * night_moon_mask * moon_up;
+        color += eval_brdf(N, V, moon_l, albedo, roughness, metallic, moon_rad, sid, auto_matte_foliage);
+    }
 
-    // 3D Clustered dynamic point & spot light loop (with DPSM shadows on first N lights).
+    // 3D Clustered dynamic point & spot light loop with StoneAge attenuation & rotated Poisson DPSM.
     uint cx = min(uint(uv.x * float(CLUSTER_X)), CLUSTER_X - 1u);
     uint cy = min(uint(uv.y * float(CLUSTER_Y)), CLUSTER_Y - 1u);
     float near_p = max(u_up.cluster_z.x, 0.05);
@@ -355,16 +506,20 @@ void main() {
         if (d2 >= rad * rad) continue;
         float d = sqrt(max(d2, 1e-4));
         vec3 L = to_l / d;
-        float fall = clamp(1.0 - d / rad, 0.0, 1.0);
-        float atten = fall * fall / (1.0 + d2 * 0.22);
+        // StoneAge smooth window + inverse-square attenuation.
+        float r_ratio = d / rad;
+        float r2 = r_ratio * r_ratio;
+        float win = clamp(1.0 - r2 * r2, 0.0, 1.0);
+        float atten = (win * win) / (d2 + 1.0);
         if (ld.dir_type.w > 0.5) {
             atten *= smoothstep(0.55, 0.85, dot(-L, normalize(ld.dir_type.xyz)));
         }
-        float pt_vis = eval_dpsm_shadow(li, pos_cr, ld.position_radius.xyz, rad);
-        color += eval_brdf(N, V, L, albedo, roughness, metallic, ld.color_intensity.rgb * ld.color_intensity.w * atten * pt_vis, sid);
+        float pt_vis = eval_dpsm_shadow(li, pos_cr, ld.position_radius.xyz, rad, vec2(px));
+        vec3 l_rad = ld.color_intensity.rgb * ld.color_intensity.w * atten * pt_vis;
+        color += eval_brdf(N, V, L, albedo, roughness, metallic, l_rad, sid, auto_matte_foliage);
     }
 
-    // Split-Sum Multi-Mip IBL (uses roughness-driven lod + BRDF integration LUT).
+    // Split-Sum Multi-Mip IBL with Turquin multi-scattering & Lagarde specular occlusion.
     float ndv = max(dot(N, V), 1e-4);
     vec3 f0 = mix(vec3(0.04), albedo, metallic);
     vec3 f_ibl = fresnel_schlick_roughness(ndv, f0, roughness);
@@ -374,32 +529,51 @@ void main() {
     float mip = roughness * max(u_up.cluster_z.z, 1.0);
     vec3 pref = textureLod(u_ibl_prefilter, refl_dir, mip).rgb;
     vec2 brdf = texture(u_brdf_lut, vec2(ndv, roughness)).rg;
-    vec3 env_diff = irr * albedo * kd_ibl;
-    vec3 env_spec = pref * (f_ibl * brdf.x + brdf.y);
 
-    // Shadow tint (`StoneAge` cool artistic fill in occluded areas).
+    float e_ibl = max(brdf.x + brdf.y, 0.05);
+    vec3 ms_ibl = vec3(1.0) + f0 * (1.0 / e_ibl - 1.0);
+    float spec_ao = compute_specular_occlusion(ndv, ao, roughness);
+
+    vec3 env_diff = irr * albedo * kd_ibl * IBL_DIFF_SCALE * ao_mb;
+    vec3 env_spec = pref * (f_ibl * brdf.x + brdf.y) * ms_ibl * IBL_SPEC_SCALE * spec_ao;
+
+    // Day/night minimum ambient fill + analytic 1-bounce ground GI.
+    float min_fill = mix(0.025, 0.08, day_factor);
+    vec3 ground_albedo = (dot(u_up.ground_bounce_sky.rgb, vec3(1.0)) > 0.01)
+        ? u_up.ground_bounce_sky.rgb
+        : vec3(0.46, 0.42, 0.28);
+    float down_w = clamp(0.5 - 0.5 * N.y, 0.0, 1.0);
+    vec3 ground_bounce = ground_albedo * u_lit.sun_color_exposure.rgb * u_lit.sun_dir_intensity.w
+        * down_w * 0.22 * day_factor * eclipse_dim * albedo * (1.0 - metallic) * ao_mb;
+    env_diff = max(env_diff, albedo * kd_ibl * min_fill * ao_mb) + ground_bounce;
+
+    // Cubemap zenith shadow tint keeps shaded foliage and cliff faces naturally colored.
     if (u_up.style_flags.y > 0.5) {
-        env_diff += vec3(0.035, 0.055, 0.115) * albedo * (1.0 - sun_vis) * 0.55;
+        vec3 zenith_col = textureLod(u_ibl_prefilter, vec3(0.0, 1.0, 0.0), 3.0).rgb;
+        vec3 tint = mix(vec3(0.035, 0.060, 0.125), clamp(zenith_col * 0.22, vec3(0.02), vec3(0.24)), day_factor);
+        env_diff += tint * albedo * (1.0 - sun_vis) * 0.55 * ao_mb;
     }
 
     // Temporal SSR & 1-bounce SSGI.
     env_spec = mix(env_spec, ssr.rgb, clamp(ssr.a * u_lit.gi_flags.y, 0.0, 1.0));
-    vec3 bounce = ssgi.rgb * albedo * clamp(u_lit.gi_flags.z, 0.0, 1.0) * 1.35;
+    vec3 bounce = ssgi.rgb * albedo * clamp(u_lit.gi_flags.z, 0.0, 1.0) * 1.35 * ao_mb;
 
-    color += (env_diff + env_spec) * u_lit.moon_color_ibl.w * ao + bounce;
+    float ibl_eclipse = mix(1.0, 0.18, clamp(u_up.ground_bounce_sky.w, 0.0, 1.0));
+    color += (env_diff + env_spec) * u_lit.moon_color_ibl.w * ibl_eclipse + bounce;
     color += albedo * emissive * 1.6;
 
-    // Stylized silhouette rim light.
+    // Grazing Fresnel rim light (StoneAge Ultra pow 3.2 * 0.42).
     if (u_up.style_flags.z > 0.5 && (sid == SHADING_DEFAULT_LIT || sid == SHADING_SUBSURFACE_FACE)) {
-        float rim = pow(clamp(1.0 - ndv, 0.0, 1.0), 3.6) * max(dot(N, sun_l) * 0.5 + 0.5, 0.15);
-        color += u_lit.sun_color_exposure.rgb * rim * (sid == SHADING_SUBSURFACE_FACE ? 0.35 : 0.16);
+        float rim = pow(clamp(1.0 - ndv, 0.0, 1.0), 3.2) * max(dot(N, sun_l) * 0.5 + 0.5, 0.18);
+        vec3 rim_col = mix(u_lit.moon_color_ibl.rgb * 1.5, u_lit.sun_color_exposure.rgb, day_factor);
+        color += rim_col * rim * (sid == SHADING_SUBSURFACE_FACE ? 0.42 : 0.22) * eclipse_dim;
     }
 
     // Underwater Ocean Caustics below `sea_level_y`.
     if (u_up.ocean_caustics.x > 0.5 && wp.y < u_up.ocean_caustics.y) {
         float wdepth = u_up.ocean_caustics.y - wp.y;
         float caust = eval_caustics(wp, u_up.ocean_caustics.z) * exp(-wdepth * 0.28) * max(sun_vis, 0.25);
-        color += vec3(0.32, 0.85, 0.92) * albedo * caust * u_lit.sun_dir_intensity.w * 1.35;
+        color += vec3(0.32, 0.85, 0.92) * albedo * caust * u_lit.sun_dir_intensity.w * 1.35 * eclipse_dim;
     }
 
     if (sid == SHADING_STYLIZED_TOON) {

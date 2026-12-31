@@ -26,13 +26,47 @@ impl Default for CameraState {
             up: Vec3::new(0.0, 1.0, 0.0),
             fov_deg: 60.0,
             near: 0.1,
-            far: 1000.0,
+            far: 200_000.0,
             aspect: 16.0 / 9.0,
         }
     }
 }
 
-/// High-level environment state (atmosphere, sun/moon, ocean, fog).
+fn default_sun_color() -> [f32; 3] {
+    [1.25, 1.18, 1.06]
+}
+fn default_moon_color() -> [f32; 3] {
+    [0.085, 0.105, 0.165]
+}
+fn default_cloud_coverage() -> f32 {
+    0.58
+}
+fn default_fog_tint() -> [f32; 3] {
+    [0.42, 0.62, 0.88]
+}
+fn default_fog_start_distance() -> f32 {
+    35.0
+}
+fn default_ground_bounce_albedo() -> [f32; 3] {
+    [0.46, 0.42, 0.28]
+}
+fn default_wind_direction() -> [f32; 2] {
+    [1.0, 0.0]
+}
+fn default_wind_strength() -> f32 {
+    0.30
+}
+fn default_wind_speed() -> f32 {
+    1.0
+}
+fn default_moon_phase() -> f32 {
+    0.5
+}
+fn default_eclipse_progress() -> f32 {
+    2.0
+}
+
+/// High-level environment state (atmosphere, sun/moon, eclipse, weather, ocean, fog).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EnvironmentFrameState {
     pub time_of_day_hours: f32,
@@ -42,6 +76,34 @@ pub struct EnvironmentFrameState {
     pub fog_density: f32,
     pub ocean_enabled: bool,
     pub sea_level_y: f32,
+    #[serde(default = "default_sun_color")]
+    pub sun_color: [f32; 3],
+    #[serde(default = "default_moon_color")]
+    pub moon_color: [f32; 3],
+    #[serde(default = "default_cloud_coverage")]
+    pub cloud_coverage: f32,
+    #[serde(default = "default_fog_tint")]
+    pub fog_tint: [f32; 3],
+    #[serde(default = "default_fog_start_distance")]
+    pub fog_start_distance: f32,
+    #[serde(default = "default_ground_bounce_albedo")]
+    pub ground_bounce_albedo: [f32; 3],
+    #[serde(default = "default_wind_direction")]
+    pub wind_direction: [f32; 2],
+    #[serde(default = "default_wind_strength")]
+    pub wind_strength: f32,
+    #[serde(default = "default_wind_speed")]
+    pub wind_speed: f32,
+    #[serde(default)]
+    pub wetness: f32,
+    #[serde(default)]
+    pub rain_intensity: f32,
+    #[serde(default = "default_moon_phase")]
+    pub moon_phase: f32,
+    #[serde(default = "default_eclipse_progress")]
+    pub eclipse_progress: f32,
+    #[serde(default)]
+    pub eclipse_totality: f32,
 }
 
 impl Default for EnvironmentFrameState {
@@ -50,9 +112,23 @@ impl Default for EnvironmentFrameState {
             time_of_day_hours: 10.5,
             sun_direction: Vec3::new(0.45, 0.78, 0.43),
             sun_intensity: 1.0,
-            fog_density: 0.001,
+            fog_density: 0.0020,
             ocean_enabled: false,
             sea_level_y: 0.0,
+            sun_color: default_sun_color(),
+            moon_color: default_moon_color(),
+            cloud_coverage: default_cloud_coverage(),
+            fog_tint: default_fog_tint(),
+            fog_start_distance: default_fog_start_distance(),
+            ground_bounce_albedo: default_ground_bounce_albedo(),
+            wind_direction: default_wind_direction(),
+            wind_strength: default_wind_strength(),
+            wind_speed: default_wind_speed(),
+            wetness: 0.0,
+            rain_intensity: 0.0,
+            moon_phase: default_moon_phase(),
+            eclipse_progress: default_eclipse_progress(),
+            eclipse_totality: 0.0,
         }
     }
 }
@@ -194,4 +270,37 @@ pub struct RenderFramePacket {
     pub lookdev: LookDevPostFxSettings,
     #[serde(default)]
     pub halton_jitter_px: [f32; 2],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn environment_frame_state_legacy_json_defaults_to_forest_day() {
+        let legacy = r#"{
+            "time_of_day_hours": 10.5,
+            "sun_direction": [0.4, 0.8, 0.3],
+            "sun_intensity": 1.0,
+            "fog_density": 0.002,
+            "ocean_enabled": false,
+            "sea_level_y": 0.0
+        }"#;
+        let env: EnvironmentFrameState = serde_json::from_str(legacy).expect("deserialize legacy");
+        assert_eq!(env.sun_color, [1.25, 1.18, 1.06]);
+        assert_eq!(env.moon_color, [0.085, 0.105, 0.165]);
+        assert_eq!(env.cloud_coverage, 0.58);
+        assert_eq!(env.fog_tint, [0.42, 0.62, 0.88]);
+        assert_eq!(env.fog_start_distance, 35.0);
+        assert_eq!(env.ground_bounce_albedo, [0.46, 0.42, 0.28]);
+        assert_eq!(env.wind_direction, [1.0, 0.0]);
+        assert_eq!(env.wind_strength, 0.30);
+        assert_eq!(env.wind_speed, 1.0);
+        assert_eq!(env.wetness, 0.0);
+        assert_eq!(env.rain_intensity, 0.0);
+        assert_eq!(env.moon_phase, 0.5);
+        assert_eq!(env.eclipse_progress, 2.0);
+        assert_eq!(env.eclipse_totality, 0.0);
+        assert_eq!(CameraState::default().far, 200_000.0);
+    }
 }

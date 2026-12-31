@@ -84,25 +84,32 @@ void main() {
     }
 
     vec3 uvw = (vec3(gid) + 0.5) / vec3(sz);
-    float far_m = max(u_fog.fog_params.y, 20.0);
-    float dist_m = (uvw.z * uvw.z) * far_m;
+    float ign = fract(52.9829189 * fract(dot(vec2(gid.xy) + vec2(float(gid.z) * 13.7, u_fog.fog_params.z * 7.3), vec2(0.06711056, 0.00583715))));
+    float z_norm = clamp(uvw.z + (ign - 0.5) / float(sz.z), 0.0, 1.0);
+    const float FROXEL_NEAR_M = 0.5;
+    float far_m = max(u_fog.fog_params.y, 160.0);
+    float dist_m = FROXEL_NEAR_M * pow(far_m / FROXEL_NEAR_M, z_norm);
     vec4 far_clip = vec4(uvw.xy * 2.0 - 1.0, 0.02, 1.0);
     vec4 far_w = u_fog.inv_view_proj_cam_rel * far_clip;
     vec3 ray = normalize(far_w.xyz / max(abs(far_w.w), 1e-5));
     vec3 wp_cr = ray * dist_m;
 
-    float h_atten = exp(-max(uvw.y * 1.45 - 0.10, 0.0) * max(u_fog.fog_params.x, 0.5));
+    float h = max(wp_cr.y + 4.0, 0.0);
+    float falloff = max(u_fog.fog_params.x > 0.001 ? u_fog.fog_params.x * 0.042 : 0.042, 0.015);
     float mist = 0.78 + 0.22 * sin(wp_cr.x * 0.15 + u_fog.fog_params.z * 0.6) * cos(wp_cr.z * 0.13);
-    float density = u_fog.sun_dir_density.w * h_atten * mist;
+    float fog_intensity = max(u_fog.sun_dir_density.w / 0.0020, 0.0) * 0.55;
+    float near_fade = smoothstep(0.5, 4.5, dist_m);
+    float density = (0.0024 * exp(-falloff * h) + 0.00028) * fog_intensity * mist * near_fade;
 
-    float g = clamp(u_fog.sun_color_g.w, -0.85, 0.85);
-    float sun_p = hg_phase(dot(ray, normalize(u_fog.sun_dir_density.xyz)), g);
-    float moon_p = hg_phase(dot(ray, normalize(u_fog.moon_dir_temporal.xyz)), g * 0.5);
+    float g = (abs(u_fog.sun_color_g.w) > 0.05) ? clamp(u_fog.sun_color_g.w, -0.85, 0.85) : 0.65;
+    float cos_s = dot(ray, normalize(u_fog.sun_dir_density.xyz));
+    float sun_p = mix(hg_phase(cos_s, -0.18), hg_phase(cos_s, g), 0.72);
+    float moon_p = hg_phase(dot(ray, normalize(u_fog.moon_dir_temporal.xyz)), g * 0.45);
     float sun_up = smoothstep(-0.15, 0.25, u_fog.sun_dir_density.y);
     float sun_vis = fog_csm_vis(wp_cr, dist_m);
 
-    vec3 scatter = u_fog.sun_color_g.rgb * (0.18 + sun_p * 3.0) * (0.15 + 0.85 * sun_up) * sun_vis
-                 + vec3(0.22, 0.34, 0.60) * (0.12 + moon_p * 1.2) * (1.0 - sun_up * 0.6);
+    vec3 scatter = u_fog.sun_color_g.rgb * (0.20 + sun_p * 2.8) * sun_up * sun_vis
+                 + vec3(0.025, 0.042, 0.085) * (0.12 + moon_p * 1.1) * (1.0 - sun_up);
 
     for (uint i = 0u; i < u_fog.counts.x; ++i) {
         FogLightGpu ld = b_lights.lights[i];
