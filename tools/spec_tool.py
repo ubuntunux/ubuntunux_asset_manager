@@ -843,12 +843,12 @@ def _ext_brace_delta(line: str) -> int:
 
 
 def _ext_camel(name: str) -> str:
-    parts = [p for p in name.strip("_").split("_") if p]
+    parts = [p for p in re.split(r"[^A-Za-z0-9]+", name) if p]
     return "item" if not parts else parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
 
 
 def _ext_pascal(name: str) -> str:
-    parts = [p for p in name.strip("_").split("_") if p]
+    parts = [p for p in re.split(r"[^A-Za-z0-9]+", name) if p]
     return "Item" if not parts else "".join(p[:1].upper() + p[1:] for p in parts)
 
 
@@ -3705,6 +3705,20 @@ def run_self_test() -> int:
         util_txt = (no_ini_specs / "Core" / "Util.hs").read_text(encoding="utf-8")
         if "map'" not in util_txt or "init'" not in util_txt:
             failures.append(f"Expected Prelude collisions escaped with `'`, got:\n{util_txt}")
+        # Hyphenated package names (e.g. dlv-app) convert to valid PascalCase module segments (DlvApp).
+        hyph_root = root / "hyph_proj"
+        hyph_src = hyph_root / "packages" / "dlv-app" / "src" / "App"
+        hyph_src.mkdir(parents=True)
+        (hyph_src / "Menu.hs").write_text(
+            "module App.Menu where\nopenMenu :: Int -> Int\nopenMenu x = x\n",
+            encoding="utf-8",
+        )
+        hyph_specs = hyph_root / DEFAULT_SPEC_DIR
+        if cmd_resolve(hyph_root, hyph_specs) != 0:
+            failures.append("Expected hyphenated package `resolve` to produce valid module and pass GHC")
+        hyph_menu = hyph_specs / "DlvApp" / "App" / "Menu.hs"
+        if not hyph_menu.is_file() or "module DlvApp.App.Menu" not in hyph_menu.read_text(encoding="utf-8"):
+            failures.append(f"Expected DlvApp/App/Menu.hs with `module DlvApp.App.Menu`, got {[p.relative_to(hyph_specs).as_posix() for p in hyph_specs.rglob('*.hs')]}")
 
     if failures:
         print("[spec-tool:SELFTEST-FAIL]")
