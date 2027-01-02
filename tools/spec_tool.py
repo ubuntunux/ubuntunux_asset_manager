@@ -67,28 +67,72 @@ def _split_csv(raw: str) -> List[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+PRELUDE_CONFIG_RE = re.compile(
+    r"\bspecProjectConfig\s*=\s*SpecProjectConfig\s*\{(.*?)\}",
+    re.DOTALL,
+)
+PRELUDE_LIST_FIELD_RE = {
+    "roots": re.compile(r"\broots\s*=\s*\[(.*?)\]", re.DOTALL),
+    "extensions": re.compile(r"\bextensions\s*=\s*\[(.*?)\]", re.DOTALL),
+    "strip_dirs": re.compile(r"\bstripDirs\s*=\s*\[(.*?)\]", re.DOTALL),
+    "exclude": re.compile(r"\bexclude\s*=\s*\[(.*?)\]", re.DOTALL),
+}
+PRELUDE_MAX_LOC_RE = re.compile(r"\bmaxLoc\s*=\s*(\d+)\b")
+
+
+def _apply_prelude_spec_config(prelude_path: pathlib.Path, cfg: SpecConfig) -> None:
+    if not prelude_path.is_file():
+        return
+    raw = prelude_path.read_text(encoding="utf-8")
+    code = strip_hs_comments_and_strings(raw, strip_strings=False)
+    m = PRELUDE_CONFIG_RE.search(code)
+    if not m:
+        return
+    body = m.group(1)
+    for attr, pat in PRELUDE_LIST_FIELD_RE.items():
+        fm = pat.search(body)
+        if not fm:
+            continue
+        items = [s.strip() for s in STRING_RE.findall(fm.group(1)) if s.strip()]
+        if attr == "extensions":
+            items = [e if e.startswith(".") else f".{e}" for e in items]
+        setattr(cfg, attr, items)
+    mm = PRELUDE_MAX_LOC_RE.search(body)
+    if mm:
+        cfg.max_loc = max(0, int(mm.group(1)))
+
+
 def load_spec_config(root: pathlib.Path, spec_dir_override: Optional[str] = None) -> SpecConfig:
     cfg = SpecConfig()
     ini_path = root / CONFIG_FILENAME
+    parser: Optional[configparser.ConfigParser] = None
     if ini_path.is_file():
         parser = configparser.ConfigParser()
         parser.read(ini_path, encoding="utf-8")
         if parser.has_section("spec"):
-            sec = parser["spec"]
-            if "spec_dir" in sec and sec["spec_dir"].strip():
-                cfg.spec_dir = sec["spec_dir"].strip()
-            if "roots" in sec:
-                cfg.roots = _split_csv(sec["roots"])
-            if "extensions" in sec:
-                cfg.extensions = [
-                    e if e.startswith(".") else f".{e}" for e in _split_csv(sec["extensions"])
-                ]
-            if "strip_dirs" in sec:
-                cfg.strip_dirs = _split_csv(sec["strip_dirs"])
-            if "exclude" in sec:
-                cfg.exclude = _split_csv(sec["exclude"])
-            if "max_loc" in sec and sec["max_loc"].strip():
-                cfg.max_loc = max(0, int(sec["max_loc"].strip()))
+            ini_spec_dir = parser["spec"].get("spec_dir", "").strip()
+            if ini_spec_dir:
+                cfg.spec_dir = ini_spec_dir
+    if spec_dir_override:
+        cfg.spec_dir = spec_dir_override
+    # Precedence: built-in defaults -> SpecPrelude.hs `specProjectConfig` -> optional legacy spec_headers.ini -> --spec-dir.
+    _apply_prelude_spec_config(root / cfg.spec_dir / PRELUDE_NAME, cfg)
+    if parser is not None and parser.has_section("spec"):
+        sec = parser["spec"]
+        if "spec_dir" in sec and sec["spec_dir"].strip():
+            cfg.spec_dir = sec["spec_dir"].strip()
+        if "roots" in sec:
+            cfg.roots = _split_csv(sec["roots"])
+        if "extensions" in sec:
+            cfg.extensions = [
+                e if e.startswith(".") else f".{e}" for e in _split_csv(sec["extensions"])
+            ]
+        if "strip_dirs" in sec:
+            cfg.strip_dirs = _split_csv(sec["strip_dirs"])
+        if "exclude" in sec:
+            cfg.exclude = _split_csv(sec["exclude"])
+        if "max_loc" in sec and sec["max_loc"].strip():
+            cfg.max_loc = max(0, int(sec["max_loc"].strip()))
     if spec_dir_override:
         cfg.spec_dir = spec_dir_override
     return cfg
@@ -115,6 +159,15 @@ OPTIONS_GHC_RE = re.compile(r"\{-#\s*OPTIONS_GHC\b(.*?)#-\}", re.DOTALL | re.IGN
 META_DOMAIN_RE = re.compile(r"^--\s*@spec-domain:\s*(.+?)\s*$")
 META_TARGET_RE = re.compile(r"^--\s*@target:\s*(.+?)\s*$")
 META_ANCHOR_RE = re.compile(r"^--\s*@anchor:\s*(.+?)\s*::\s*(.+?)\s*$")
+
+DELIV_TARGET_RE = re.compile(r'\bTargetFile\s+"((?:\\.|[^"\\])*)"')
+DELIV_ASSET_RE = re.compile(r'\bAssetFile\s+"((?:\\.|[^"\\])*)"')
+DELIV_EXPORT_RE = re.compile(r'\bMustExport\s*\[(.*?)\]', re.DOTALL)
+DELIV_SCHEMA_RE = re.compile(r'\bJsonSchema\s+"((?:\\.|[^"\\])*)"')
+DECLARATIVE_MARKER_RE = re.compile(
+    r"\b(?:Declarative|SpecDerivation|mkSpec|mkDomainSpec|mkAppSpec|mkCliSpec)\b"
+)
+AUTO_INVENTORY_MARKER_RE = re.compile(r"\bAutoInventory\b")
 
 MODULE_RE = re.compile(r"^module\s+([A-Z][A-Za-z0-9_.]*)")
 TYPE_START_RE = re.compile(r"^(data|newtype|type)\s+([A-Z][A-Za-z0-9_']*)")
@@ -202,6 +255,9 @@ class SpecModule:
     functions: Dict[str, DeclSpec]
     decl_order: List[Tuple[str, str]]  # (kind, name)
     imports: List[str]
+    sync_mode: str = "auto"  # "declarative" or "auto"
+    derivation_exports: List[str] = field(default_factory=list)
+    derivation_assets: List[str] = field(default_factory=list)
 
 
 def strip_hs_comments_and_strings(text: str, strip_strings: bool = True) -> str:
@@ -488,6 +544,37 @@ def parse_spec_text(rel_path: str, text: str) -> SpecModule:
             continue
         functions[name] = _parse_single_fn_body(name, sig, defs)
 
+    code_with_strings = strip_hs_comments_and_strings(text, strip_strings=False)
+    code_no_strings = strip_hs_comments_and_strings(text, strip_strings=True)
+    derivation_exports: List[str] = []
+    derivation_assets: List[str] = []
+    if module_name == "SpecPrelude":
+        sync_mode = "declarative"
+    else:
+        for tm in DELIV_TARGET_RE.finditer(code_with_strings):
+            tpath = tm.group(1).strip()
+            if tpath and tpath not in targets:
+                targets.append(tpath)
+        for am in DELIV_ASSET_RE.finditer(code_with_strings):
+            apath = am.group(1).strip()
+            if apath and apath not in derivation_assets:
+                derivation_assets.append(apath)
+        for em in DELIV_EXPORT_RE.finditer(code_with_strings):
+            for sym in STRING_RE.findall(em.group(1)):
+                s = sym.strip()
+                if s and s not in derivation_exports:
+                    derivation_exports.append(s)
+        for sm in DELIV_SCHEMA_RE.finditer(code_with_strings):
+            s = sm.group(1).strip()
+            if s and s not in derivation_exports:
+                derivation_exports.append(s)
+        if AUTO_INVENTORY_MARKER_RE.search(code_no_strings):
+            sync_mode = "auto"
+        elif DECLARATIVE_MARKER_RE.search(code_no_strings):
+            sync_mode = "declarative"
+        else:
+            sync_mode = "auto"
+
     return SpecModule(
         rel_path=rel_path.replace("\\", "/"),
         module_name=module_name,
@@ -499,6 +586,9 @@ def parse_spec_text(rel_path: str, text: str) -> SpecModule:
         functions=functions,
         decl_order=decl_order,
         imports=imports,
+        sync_mode=sync_mode,
+        derivation_exports=derivation_exports,
+        derivation_assets=derivation_assets,
     )
 
 
@@ -561,13 +651,12 @@ def audit_spec_file(root: pathlib.Path, fp: pathlib.Path, max_loc: int = 0) -> L
     no_comments = strip_hs_comments_and_strings(text, strip_strings=False)
     code_only = strip_hs_comments_and_strings(text, strip_strings=True)
 
-    for idx, line in enumerate(code_only.splitlines(), start=1):
-        if BARE_UNDEFINED_RE.search(line):
-            hits.append(
-                f"{rel}:{idx}: bare `undefined` is ambiguous; use `leaf`/`leafOn` with a concrete intent description"
-            )
-
     if not is_prelude:
+        for idx, line in enumerate(code_only.splitlines(), start=1):
+            if BARE_UNDEFINED_RE.search(line):
+                hits.append(
+                    f"{rel}:{idx}: bare `undefined` is ambiguous; use `leaf`/`leafOn` with a concrete intent description"
+                )
         for idx, line in enumerate(no_comments.splitlines(), start=1):
             if ERROR_TODO_RE.search(line):
                 hits.append(
@@ -696,31 +785,125 @@ def _audit_all_specs(
 
 
 EXTRACT_MAX_LOC = 190
-EXTRACT_PRELUDE_SRC = """{-# LANGUAGE GHC2021 #-}
+EXTRACT_PRELUDE_SRC = """{-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE GHC2021 #-}
+{-# LANGUAGE MonoLocalBinds #-}
 {-# LANGUAGE NoFieldSelectors #-}
 {-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE UndecidableInstances #-}
 
--- | Minimal prelude for outliner-style compilable Haskell Super Headers (`spec_headers/*.hs`).
--- Uses zero external dependencies (`base` only) and focuses on clear intent expression.
+-- | Core eDSL and single source of truth (SSoT) for outliner-style Haskell
+-- Super Headers (`spec_headers/*.hs`). Uses zero external dependencies (`base` only).
+--
+-- == Design Model (Unidirectional: Spec -> Realized Code)
+-- Specs declare intent (`What`), deliverables (`TargetFile`, `MustExport`,
+-- `JsonSchema`, `AssetFile`, ...), rules, and executable assertions. Production
+-- source files never need reverse pointers (`@spec`) back to `spec_headers/`.
+--
+-- == Rules Enforced by GHC vs `spec_tool.py`
+-- 1. `ghc-undefined-trap`: Importing `SpecPrelude` blocks bare `undefined` at
+--    compile time (custom `TypeError` under `NoImplicitPrelude`, ambiguity error
+--    under implicit `Prelude`). `spec_tool check` also guards files without it.
+-- 2. `static-pragma-and-stub-guard`: `spec_tool check` rejects
+--    `-fdefer-type-errors`, `-fdefer-typed-holes`, `error "TODO..."`, and
+--    unexecuted empty `leaf ""`.
+-- 3. `nix-unidirectional-mapping`: Default mapping follows `specProjectConfig`
+--    in `SpecPrelude.hs` (optional legacy fallback: `spec_headers.ini`);
+--    explicit/multi-file mappings use `TargetFile` in `SpecDerivation`.
+-- 4. `resolve-sync-boundary`: `Declarative` specs (`mkSpec`/`Declarative`) are
+--    authoritative (`Spec <= Realized`) and never pruned or mutated by
+--    `spec_tool resolve`. Only `AutoInventory` functions (`fn :: String -> String`
+--    with `leafOn ctx "<sym>: ..."`) are auto-synced by `resolve`.
+-- 5. `entry-point-and-standalone-run`: `Outline.hs` declares `main :: IO ()`
+--    invoking `verifySpecs`, runnable standalone via
+--    `ghc -e Outline.main -ispec_headers spec_headers/Outline.hs` or `spec_tool run`.
 module SpecPrelude
-  ( leaf
+  ( module BasePrelude
+  , undefined
+  , SpecLeaf (..)
+  , SpecViolation (..)
+  , leaf
   , leafOn
   , intent
   , invariant
+  , requires
+  , ensures
   , (|>)
+  , SyncMode (..)
+  , Deliverable (..)
+  , Rule (..)
+  , SpecAssert (..)
+  , SpecDerivation (..)
+  , mkSpec
+  , withSyncMode
+  , withOutputs
+  , withRules
+  , withAssertions
+  , produces
+  , evalExample
+  , verifySpecs
+  , SpecProjectConfig (..)
+  , specProjectConfig
+  , ToolRule (..)
+  , specToolContract
   )
 where
+
+import Prelude as BasePrelude hiding (undefined)
+import Prelude qualified as RawPrelude
+import Control.Exception (Exception (..), SomeException, evaluate, fromException, throw, try)
+import Data.Char (isAlphaNum, isSpace)
+import Data.List (isInfixOf)
+import GHC.TypeLits (ErrorMessage (..), TypeError)
+import System.Exit (exitFailure)
+import System.IO (IOMode (ReadMode), hFileSize, hGetContents', hSetEncoding, utf8, withBinaryFile, withFile)
+
+-- ---------------------------------------------------------------------------
+-- 1. Outliner & Live Assertion eDSL
+-- ---------------------------------------------------------------------------
+
+class NoUndefined where
+instance
+  TypeError ('Text "Bare `undefined` is disallowed in specs; use `leaf` or `leafOn` with a concrete intent.") =>
+  NoUndefined
+
+undefined :: NoUndefined => a
+undefined = RawPrelude.undefined
+
+-- | Typed exception for intentionally folded outline nodes.
+newtype SpecLeaf = SpecLeaf String
+  deriving (Eq)
+
+instance Show SpecLeaf where
+  show (SpecLeaf msg) = "SPEC_LEAF: " <> msg
+
+instance Exception SpecLeaf
+
+-- | Typed exception for violated spec contracts (empty leaf, pre/postcondition).
+newtype SpecViolation = SpecViolation String
+  deriving (Eq)
+
+instance Show SpecViolation where
+  show (SpecViolation msg) = "SPEC_VIOLATION: " <> msg
+
+instance Exception SpecViolation
 
 -- | Collapsed outline node without explicit dependency capture.
 {-# NOINLINE leaf #-}
 leaf :: String -> a
-leaf msg = error ("SPEC_LEAF: " <> msg)
+leaf msg
+  | all isSpace msg = throw (SpecViolation "Empty leaf intent description")
+  | otherwise = throw (SpecLeaf msg)
 
--- | Collapsed outline node that consumes `deps` so `-Wall -Werror` emits zero
--- unused-match warnings while keeping the node folded for AI implementation.
+-- | Collapsed outline node that consumes `deps` so `-Wall` emits zero unused-match
+-- warnings while keeping the node folded for implementation.
 {-# NOINLINE leafOn #-}
 leafOn :: deps -> String -> a
-leafOn !_deps msg = error ("SPEC_LEAF: " <> msg)
+leafOn !_deps msg
+  | all isSpace msg = throw (SpecViolation "Empty leaf intent description")
+  | otherwise = throw (SpecLeaf msg)
 
 -- | Lightweight semantic annotation wrapper (zero runtime cost in specs).
 intent :: String -> a -> a
@@ -730,10 +913,306 @@ intent _ x = x
 invariant :: String -> a -> a
 invariant _ x = x
 
+-- | Live precondition guard executed when the spec value is evaluated.
+requires :: Bool -> String -> a -> a
+requires cond msg x
+  | cond = x
+  | otherwise = throw (SpecViolation ("PRECONDITION: " <> msg))
+
+-- | Live postcondition guard executed when the spec value is evaluated.
+ensures :: (a -> Bool) -> String -> a -> a
+ensures ok msg x
+  | ok x = x
+  | otherwise = throw (SpecViolation ("POSTCONDITION: " <> msg))
+
 -- | Left-to-right pipeline operator for top-down outliner readability.
 infixl 1 |>
 (|>) :: a -> (a -> b) -> b
 x |> f = f x
+
+-- ---------------------------------------------------------------------------
+-- 2. Unidirectional Spec Derivation eDSL
+-- ---------------------------------------------------------------------------
+
+-- | Synchronization authority between spec modules and source files.
+data SyncMode
+  = Declarative
+  | AutoInventory
+  deriving (Eq, Show)
+
+-- | Realized output expected to exist in the target repository.
+data Deliverable
+  = TargetFile FilePath
+  | MustExport [String]
+  | JsonSchema String
+  | CliCommand String
+  | AssetFile FilePath
+  | CustomOutput String String
+  deriving (Eq, Show)
+
+-- | Architecture or domain contract rule attached to a derivation.
+data Rule
+  = Invariant String
+  | StateRule String
+  | Forbidden String
+  deriving (Eq, Show)
+
+-- | Executable boolean assertion checked during `verifySpecs`.
+data SpecAssert = Assert String Bool
+  deriving (Eq, Show)
+
+-- | Self-contained declarative spec bundle describing outputs, rules, and checks.
+data SpecDerivation = SpecDerivation
+  { specName :: String
+  , syncMode :: SyncMode
+  , outputs :: [Deliverable]
+  , rules :: [Rule]
+  , assertions :: [SpecAssert]
+  }
+  deriving (Eq, Show)
+
+-- | Create a new `Declarative` derivation with empty lists.
+mkSpec :: String -> SpecDerivation
+mkSpec name =
+  SpecDerivation
+    { specName = name
+    , syncMode = Declarative
+    , outputs = []
+    , rules = []
+    , assertions = []
+    }
+
+withSyncMode :: SyncMode -> SpecDerivation -> SpecDerivation
+withSyncMode mode d = d {syncMode = mode}
+
+withOutputs :: [Deliverable] -> SpecDerivation -> SpecDerivation
+withOutputs xs d = d {outputs = d.outputs <> xs}
+
+withRules :: [Rule] -> SpecDerivation -> SpecDerivation
+withRules xs d = d {rules = d.rules <> xs}
+
+withAssertions :: [SpecAssert] -> SpecDerivation -> SpecDerivation
+withAssertions xs d = d {assertions = d.assertions <> xs}
+
+-- | Inline deliverable tagging combinator (zero runtime cost in specs).
+produces :: Deliverable -> a -> a
+produces _ x = x
+
+-- ---------------------------------------------------------------------------
+-- 3. Native Standalone Verifier (`ghc -e Outline.main`)
+-- ---------------------------------------------------------------------------
+
+readUtf8File :: FilePath -> IO (Either IOError String)
+readUtf8File path =
+  try @IOError $
+    withFile path ReadMode $ \\h -> do
+      hSetEncoding h utf8
+      hGetContents' h
+
+checkFileExists :: FilePath -> IO Bool
+checkFileExists path = do
+  res <- try @IOError (withBinaryFile path ReadMode hFileSize)
+  pure (either (const False) (const True) res)
+
+isIdentChar :: Char -> Bool
+isIdentChar c = isAlphaNum c || c == '_'
+
+hasWord :: String -> String -> Bool
+hasWord needle haystack
+  | null needle = False
+  | otherwise = go True haystack
+  where
+    go _ [] = False
+    go atStart rest@(c : cs)
+      | atStart && startsWithWord needle rest = True
+      | otherwise = go (not (isIdentChar c)) cs
+
+    startsWithWord [] [] = True
+    startsWithWord [] (h : _) = not (isIdentChar h)
+    startsWithWord (n : ns) (h : hs) = n == h && startsWithWord ns hs
+    startsWithWord _ [] = False
+
+firstLineOf :: SomeException -> String
+firstLineOf ex =
+  case lines (displayException ex) of
+    (l : _) -> l
+    [] -> displayException ex
+
+-- | Evaluate a single `(label, value)` example, separating `[LEAF]` from `[ERROR]`.
+evalExample :: String -> String -> IO String
+evalExample label raw = do
+  res <- try @SomeException (evaluate (foldr seq () raw) >> pure raw)
+  case res of
+    Right val -> do
+      putStrLn ("[EVAL] " <> label <> " => " <> val)
+      pure "EVAL"
+    Left ex ->
+      case fromException @SpecLeaf ex of
+        Just leafEx -> do
+          putStrLn ("[LEAF] " <> label <> " => " <> show leafEx)
+          pure "LEAF"
+        Nothing -> do
+          putStrLn ("[ERROR] " <> label <> " => " <> firstLineOf ex)
+          pure "ERROR"
+
+checkAssert :: String -> SpecAssert -> IO String
+checkAssert sname (Assert label cond) = do
+  res <- try @SomeException (evaluate cond)
+  case res of
+    Right True -> do
+      putStrLn ("[ASSERT-PASS] " <> sname <> " :: " <> label)
+      pure "PASS"
+    Right False -> do
+      putStrLn ("[ASSERT-FAIL] " <> sname <> " :: " <> label)
+      pure "FAIL"
+    Left ex ->
+      case fromException @SpecLeaf ex of
+        Just leafEx -> do
+          putStrLn ("[ASSERT-LEAF] " <> sname <> " :: " <> label <> " => " <> show leafEx)
+          pure "LEAF"
+        Nothing -> do
+          putStrLn ("[ASSERT-FAIL] " <> sname <> " :: " <> label <> " => " <> firstLineOf ex)
+          pure "FAIL"
+
+checkDeliverables :: SpecDerivation -> IO (Int, Int)
+checkDeliverables d = do
+  let targetPaths = [p | TargetFile p <- d.outputs]
+      assetPaths = [p | AssetFile p <- d.outputs]
+      mustExports = concat [syms | MustExport syms <- d.outputs]
+      schemas = [ty | JsonSchema ty <- d.outputs]
+      cliCmds = [cmd | CliCommand cmd <- d.outputs]
+      customs = [(k, v) | CustomOutput k v <- d.outputs]
+  loaded <- mapM (\\p -> fmap (p,) (readUtf8File p)) targetPaths
+  tRes <- mapM reportTarget loaded
+  let contents = [body | (_, Right body) <- loaded]
+  aRes <- mapM reportAsset assetPaths
+  eRes <- mapM (reportExport contents) mustExports
+  sRes <- mapM (reportSchema contents) schemas
+  cRes <- mapM (reportCli contents) cliCmds
+  mapM_ reportCustom customs
+  let allRes = tRes <> aRes <> eRes <> sRes <> cRes
+      okCnt = length (filter id allRes)
+      failCnt = length (filter not allRes)
+  pure (okCnt, failCnt)
+  where
+    prefix = d.specName <> " :: "
+    reportTarget (p, Right _) = do
+      putStrLn ("[REALIZED] " <> prefix <> "TargetFile " <> p)
+      pure True
+    reportTarget (p, Left _) = do
+      putStrLn ("[UNREALIZED] " <> prefix <> "TargetFile " <> p <> " (missing)")
+      pure False
+    reportAsset p = do
+      exists <- checkFileExists p
+      if exists
+        then putStrLn ("[REALIZED] " <> prefix <> "AssetFile " <> p) >> pure True
+        else putStrLn ("[UNREALIZED] " <> prefix <> "AssetFile " <> p <> " (missing)") >> pure False
+    reportExport contents sym
+      | any (hasWord sym) contents = do
+          putStrLn ("[REALIZED] " <> prefix <> "MustExport " <> sym)
+          pure True
+      | otherwise = do
+          putStrLn ("[UNREALIZED] " <> prefix <> "MustExport " <> sym <> " (not found in TargetFile(s))")
+          pure False
+    reportSchema contents ty
+      | any (\\body -> hasWord ty body && hasWord "JsonSchema" body) contents = do
+          putStrLn ("[REALIZED] " <> prefix <> "JsonSchema " <> ty)
+          pure True
+      | otherwise = do
+          putStrLn ("[UNREALIZED] " <> prefix <> "JsonSchema " <> ty <> " (type + JsonSchema not found)")
+          pure False
+    reportCli contents cmd
+      | any (cmd `isInfixOf`) contents = do
+          putStrLn ("[REALIZED] " <> prefix <> "CliCommand " <> cmd)
+          pure True
+      | otherwise = do
+          putStrLn ("[UNREALIZED] " <> prefix <> "CliCommand " <> cmd <> " (not found in TargetFile(s))")
+          pure False
+    reportCustom (k, v) =
+      putStrLn ("[CUSTOM] " <> prefix <> k <> ": " <> v)
+
+-- | Verify all assertions, realized deliverables, and example evaluations.
+verifySpecs :: [SpecDerivation] -> [(String, String)] -> IO ()
+verifySpecs derivations examples = do
+  assertTags <- concat <$> mapM (\\d -> mapM (checkAssert d.specName) d.assertions) derivations
+  delivCounts <- mapM checkDeliverables derivations
+  exTags <- mapM (uncurry evalExample) examples
+  let assertPass = length (filter (== "PASS") assertTags)
+      assertFail = length (filter (== "FAIL") assertTags)
+      realizedCnt = sum (map fst delivCounts)
+      unrealizedCnt = sum (map snd delivCounts)
+      evalCnt = length (filter (== "EVAL") exTags)
+      leafCnt = length (filter (== "LEAF") exTags)
+      errCnt = length (filter (== "ERROR") exTags)
+      totalErrs = assertFail + unrealizedCnt + errCnt
+      summary =
+        "asserts=" <> show assertPass <> "/" <> show (assertPass + assertFail)
+          <> " realized=" <> show realizedCnt
+          <> " unrealized=" <> show unrealizedCnt
+          <> " evaluated=" <> show evalCnt
+          <> " leaves=" <> show leafCnt
+          <> " errors=" <> show errCnt
+  if totalErrs > 0
+    then do
+      putStrLn ("[spec-verify:FAIL] " <> summary)
+      exitFailure
+    else putStrLn ("[spec-verify:PASS] " <> summary)
+
+-- ---------------------------------------------------------------------------
+-- 4. Project Scan Config & Explicit Boundary Contract for `spec_tool.py`
+-- ---------------------------------------------------------------------------
+
+-- | GHC-checked project scan settings (replaces legacy `spec_headers.ini`).
+data SpecProjectConfig = SpecProjectConfig
+  { roots :: [String]
+  , extensions :: [String]
+  , stripDirs :: [String]
+  , exclude :: [String]
+  , maxLoc :: Int
+  }
+  deriving (Eq, Show)
+
+specProjectConfig :: SpecProjectConfig
+specProjectConfig =
+  SpecProjectConfig
+    { roots = ["crates/*/src", "packages/*/src", "src"]
+    , extensions = [".rs", ".hs"]
+    , stripDirs = ["crates", "packages", "src"]
+    , exclude = []
+    , maxLoc = 0
+    }
+
+-- | Machine-readable contract describing rules enforced by GHC vs `spec_tool.py`.
+data ToolRule = ToolRule
+  { ruleId :: String
+  , enforcedBy :: String
+  , summary :: String
+  }
+  deriving (Eq, Show)
+
+specToolContract :: [ToolRule]
+specToolContract =
+  [ ToolRule
+      "ghc-undefined-trap"
+      "GHC (+ spec_tool check)"
+      "Importing SpecPrelude blocks bare undefined at compile time; spec_tool check also guards modules without SpecPrelude."
+  , ToolRule
+      "static-pragma-and-stub-guard"
+      "spec_tool check"
+      "Rejects -fdefer-type-errors, -fdefer-typed-holes, error \\"TODO...\\", and unexecuted empty leaf \\"\\"."
+  , ToolRule
+      "nix-unidirectional-mapping"
+      "SpecDerivation / specProjectConfig"
+      "Default mapping follows specProjectConfig in SpecPrelude.hs (optional legacy fallback: spec_headers.ini); explicit or multi-file mappings use TargetFile. Production source code must never carry @spec reverse pointers."
+  , ToolRule
+      "resolve-sync-boundary"
+      "spec_tool resolve"
+      "Declarative specs (mkSpec/Declarative) are authoritative (Spec <= Realized) and never pruned or mutated by resolve. Only AutoInventory fn :: String -> String leafOn stubs are auto-synced."
+  , ToolRule
+      "entry-point-and-standalone-run"
+      "Outline.main"
+      "Outline.hs declares main :: IO () invoking verifySpecs, runnable standalone via `ghc -e Outline.main -ispec_headers spec_headers/Outline.hs` or `spec_tool run`."
+  ]
 """
 
 EXTRACT_HS_RESERVED = {
@@ -747,21 +1226,22 @@ EXTRACT_HS_PRELUDE = EXTRACT_HS_RESERVED | {
     "abs", "acos", "acosh", "all", "and", "any", "appendFile", "asin", "asinh",
     "atan", "atan2", "atanh", "break", "ceiling", "compare", "concat", "concatMap",
     "const", "cos", "cosh", "curry", "cycle", "div", "divMod", "drop", "dropWhile",
-    "either", "elem", "enumFrom", "enumFromThen", "enumFromThenTo", "enumFromTo",
-    "error", "even", "exp", "fail", "filter", "flip", "floor", "fmap", "foldl",
+    "either", "elem", "ensures", "enumFrom", "enumFromThen", "enumFromThenTo", "enumFromTo",
+    "error", "evalExample", "even", "exp", "fail", "filter", "flip", "floor", "fmap", "foldl",
     "foldl1", "foldr", "foldr1", "fromEnum", "fromInteger", "fromIntegral",
     "fromRational", "fst", "gcd", "getChar", "getLine", "head", "id", "init",
     "intent", "interact", "invariant", "ioError", "iterate", "last", "lcm", "leaf",
     "leafOn", "length", "lines", "log", "logBase", "lookup", "main", "map", "mapM",
     "mapM_", "max", "maxBound", "maximum", "maybe", "min", "minBound", "minimum",
-    "mod", "negate", "not", "notElem", "null", "odd", "or", "otherwise", "pi",
-    "pred", "print", "product", "properFraction", "pure", "putStr", "putStrLn",
+    "mkSpec", "mod", "negate", "not", "notElem", "null", "odd", "or", "otherwise", "pi",
+    "pred", "print", "produces", "product", "properFraction", "pure", "putStr", "putStrLn",
     "quot", "quotRem", "read", "readFile", "realToFrac", "recip", "rem", "repeat",
-    "replicate", "return", "reverse", "round", "scanl", "scanl1", "scanr", "scanr1",
+    "replicate", "requires", "return", "reverse", "round", "scanl", "scanl1", "scanr", "scanr1",
     "seq", "sequence", "sequence_", "show", "signum", "sin", "sinh", "snd", "span",
-    "splitAt", "sqrt", "subtract", "succ", "sum", "tail", "take", "takeWhile",
+    "specProjectConfig", "specToolContract", "splitAt", "sqrt", "subtract", "succ", "sum", "tail", "take", "takeWhile",
     "tan", "tanh", "toEnum", "truncate", "uncurry", "undefined", "unlines", "unzip",
-    "unzip3", "unwords", "userError", "words", "writeFile", "zip", "zip3", "zipWith",
+    "unzip3", "unwords", "userError", "verifySpecs", "withAssertions", "withOutputs",
+    "withRules", "withSyncMode", "words", "writeFile", "zip", "zip3", "zipWith",
     "zipWith3",
 }
 
@@ -1918,6 +2398,8 @@ def _resolve_is_pure_auto_spec(
     m: SpecModule,
     is_rust: Optional[bool] = None,
 ) -> bool:
+    if m.sync_mode == "declarative":
+        return False
     if any(imp != "SpecPrelude" for imp in m.imports):
         return False
     for fn in m.functions.values():
@@ -2378,6 +2860,9 @@ def cmd_resolve(
     for m in spec_mods:
         matched_src = _match_source(m)
         if matched_src is None:
+            if m.sync_mode == "declarative":
+                surviving_mods.append(m)
+                continue
             is_auto_orphan = _resolve_is_pure_auto_spec(m) and (
                 bool(m.functions) or not m.types or bool(m.targets)
             )
@@ -2403,12 +2888,26 @@ def cmd_resolve(
         used_mods.add(m.module_name)
         fp = root / m.rel_path
         orig_text = fp.read_text(encoding="utf-8")
+        for t in m.targets:
+            covered_targets.add(t)
         matched_src = _match_source(m)
         if matched_src is None:
             active_entries.append((m.rel_path, m.module_name, m.rel_path))
             continue
         primary_tgt = matched_src.relative_to(root).as_posix()
         covered_targets.add(primary_tgt)
+        if m.sync_mode == "declarative":
+            anc_text, anc_changed, anc_notes = _resolve_sync_anchors_in_text(
+                root, orig_text, allow_backfill=False
+            )
+            if anc_changed:
+                detail = f"{m.rel_path} ({'; '.join(anc_notes)})" if anc_notes else m.rel_path
+                actions.append(("SYNC-ANCHOR", detail))
+                synced_cnt += 1
+                if not dry_run:
+                    fp.write_text(anc_text, encoding="utf-8")
+            active_entries.append((primary_tgt, m.module_name, primary_tgt))
+            continue
         is_rust = matched_src.suffix == ".rs"
         eff_mod_name = m.module_name
         if _resolve_is_pure_auto_spec(m, is_rust=is_rust):
@@ -2708,7 +3207,9 @@ def cmd_run(
             if module not in by_name:
                 print(f"[spec-run:FAIL] unknown module: {module}")
                 return 1
-            imports = ["import SpecPrelude"] + ([f"import {module}"] if module != "SpecPrelude" else [])
+            imports = (["import SpecPrelude"] if ("SpecPrelude" in by_name and module != "SpecPrelude") else []) + [
+                f"import {module}"
+            ]
         else:
             imports = [f"import {m.module_name}" for m in mods]
         main_src = "\n".join(
@@ -2731,31 +3232,44 @@ def cmd_run(
         if target_mod not in by_name:
             print(f"[spec-run:FAIL] unknown module: {target_mod}")
             return 1
-        if "specExamples" not in by_name[target_mod].functions:
-            print(f"[spec-run] {target_mod} does not define `specExamples :: [(String, String)]`.")
+        main_fn = by_name[target_mod].functions.get("main")
+        if main_fn is not None and re.search(r"::\s*IO\s*\(\s*\)", main_fn.signature):
+            main_src = "\n".join(
+                [
+                    "module SpecRunnerMain (specRunnerMain) where",
+                    f"import qualified {target_mod} as TargetEntry",
+                    "",
+                    "specRunnerMain :: IO ()",
+                    "specRunnerMain = TargetEntry.main",
+                    "",
+                ]
+            )
+        elif "specExamples" not in by_name[target_mod].functions:
+            print(f"[spec-run] {target_mod} does not define `main :: IO ()` or `specExamples :: [(String, String)]`.")
             print('Usage: python3 scripts/spec_tool.py run "<pure Haskell expression>" [--module <Mod>]')
             return 0
-        main_src = "\n".join(
-            [
-                "{-# LANGUAGE TypeApplications #-}",
-                "module SpecRunnerMain (specRunnerMain) where",
-                f"import {target_mod} (specExamples)",
-                *_runner_helpers_hs(),
-                "",
-                "specRunnerMain :: IO ()",
-                "specRunnerMain = do",
-                "  tags <- mapM (uncurry evalCase) specExamples",
-                '  let evalCnt = length (filter (== "EVAL") tags)',
-                '      leafCnt = length (filter (== "LEAF") tags)',
-                '      errCnt = length (filter (== "ERROR") tags)',
-                "  if errCnt > 0",
-                "    then do",
-                '      putStrLn ("[spec-run:FAIL] evaluated=" <> show evalCnt <> " leaves=" <> show leafCnt <> " errors=" <> show errCnt)',
-                "      exitFailure",
-                '    else putStrLn ("[spec-run:PASS] evaluated=" <> show evalCnt <> " leaves=" <> show leafCnt)',
-                "",
-            ]
-        )
+        else:
+            main_src = "\n".join(
+                [
+                    "{-# LANGUAGE TypeApplications #-}",
+                    "module SpecRunnerMain (specRunnerMain) where",
+                    f"import {target_mod} (specExamples)",
+                    *_runner_helpers_hs(),
+                    "",
+                    "specRunnerMain :: IO ()",
+                    "specRunnerMain = do",
+                    "  tags <- mapM (uncurry evalCase) specExamples",
+                    '  let evalCnt = length (filter (== "EVAL") tags)',
+                    '      leafCnt = length (filter (== "LEAF") tags)',
+                    '      errCnt = length (filter (== "ERROR") tags)',
+                    "  if errCnt > 0",
+                    "    then do",
+                    '      putStrLn ("[spec-run:FAIL] evaluated=" <> show evalCnt <> " leaves=" <> show leafCnt <> " errors=" <> show errCnt)',
+                    "      exitFailure",
+                    '    else putStrLn ("[spec-run:PASS] evaluated=" <> show evalCnt <> " leaves=" <> show leafCnt)',
+                    "",
+                ]
+            )
 
     with tempfile.TemporaryDirectory(prefix="ubx_spec_run_") as run_tmp:
         bin_path = pathlib.Path(run_tmp) / "spec_runner"
@@ -3557,6 +4071,28 @@ def check_anchors_data(root: pathlib.Path, spec_dir: pathlib.Path) -> Tuple[List
                     ok_lines.append(f"[OK] {mod.rel_path}: {anch.path} :: {sym}")
                 else:
                     warn_lines.append(f"[DRIFT-WARN] {mod.rel_path}: missing symbol `{sym}` in `{anch.path}`")
+        if mod.module_name == "SpecPrelude":
+            continue
+        target_bodies: List[str] = []
+        if mod.sync_mode == "declarative" or mod.derivation_exports:
+            for tpath in mod.targets:
+                tgt = root / tpath
+                if tgt.is_file():
+                    ok_lines.append(f"[OK] {mod.rel_path}: TargetFile `{tpath}`")
+                    target_bodies.append(tgt.read_text(encoding="utf-8"))
+                else:
+                    warn_lines.append(f"[DRIFT-WARN] {mod.rel_path}: missing TargetFile `{tpath}`")
+        for apath in mod.derivation_assets:
+            atgt = root / apath
+            if atgt.is_file():
+                ok_lines.append(f"[OK] {mod.rel_path}: AssetFile `{apath}`")
+            else:
+                warn_lines.append(f"[DRIFT-WARN] {mod.rel_path}: missing AssetFile `{apath}`")
+        for sym in mod.derivation_exports:
+            if any(re.search(rf"\b{re.escape(sym)}\b", body) for body in target_bodies):
+                ok_lines.append(f"[OK] {mod.rel_path}: deliverable symbol `{sym}`")
+            else:
+                warn_lines.append(f"[DRIFT-WARN] {mod.rel_path}: missing deliverable symbol `{sym}`")
     return ok_lines, warn_lines
 
 
@@ -4235,12 +4771,168 @@ def run_self_test() -> int:
         if len(after_logs) != before_count:
             failures.append(f"Expected --no-log not to create extra logs, got {before_count} -> {len(after_logs)}")
 
+        # 15. Nix-style Declarative SpecDerivation, GHC undefined trap, standalone verifySpecs, & resolve protection.
+        nix_root = root / "nix_proj"
+        nix_src = nix_root / "crates" / "gh_domain" / "src"
+        nix_src.mkdir(parents=True)
+        (nix_root / "assets").mkdir(parents=True)
+        (nix_root / "assets" / "palette.txt").write_text("gold\n", encoding="utf-8")
+        (nix_src / "decl_mod.rs").write_text(
+            "#[derive(schemars::JsonSchema)]\npub struct HeroState { pub hp: i32 }\npub fn hero_step() {}\n",
+            encoding="utf-8",
+        )
+        (nix_src / "auto_mod.rs").write_text("pub fn auto_fn() {}\n", encoding="utf-8")
+        nix_specs = nix_root / DEFAULT_SPEC_DIR
+        nix_specs.mkdir(parents=True)
+        (nix_specs / "SpecPrelude.hs").write_text(EXTRACT_PRELUDE_SRC, encoding="utf-8")
+        decl_dir = nix_specs / "GhDomain"
+        decl_dir.mkdir(parents=True)
+        decl_spec_path = decl_dir / "DeclMod.hs"
+        decl_spec_src = (
+            "{-# LANGUAGE GHC2021 #-}\n"
+            "module GhDomain.DeclMod (spec, calcDamage, pendingStep) where\n"
+            "import SpecPrelude\n"
+            "calcDamage :: Int -> Int\n"
+            'calcDamage x = requires (x >= 0) "non-negative" x |> ensures (>= 0) "non-negative"\n'
+            "pendingStep :: String -> String\n"
+            'pendingStep ctx = produces (MustExport ["hero_step"]) (leafOn ctx "pending hero tick")\n'
+            "spec :: SpecDerivation\n"
+            'spec = mkSpec "GhDomain.DeclMod"\n'
+            '  |> withOutputs [TargetFile "crates/gh_domain/src/decl_mod.rs", MustExport ["HeroState", "hero_step"], JsonSchema "HeroState", AssetFile "assets/palette.txt"]\n'
+            '  |> withRules [Invariant "Pure domain logic"]\n'
+            '  |> withAssertions [Assert "damage identity" (calcDamage 5 == 5)]\n'
+        )
+        decl_spec_path.write_text(decl_spec_src, encoding="utf-8")
+        (decl_dir / "AutoMod.hs").write_text(
+            "{-# LANGUAGE GHC2021 #-}\n"
+            "module GhDomain.AutoMod (autoFn) where\n"
+            "import SpecPrelude (leafOn)\n"
+            "autoFn :: String -> String\n"
+            'autoFn ctx = leafOn ctx "auto_fn: pub fn auto_fn()"\n',
+            encoding="utf-8",
+        )
+        (nix_specs / "Outline.hs").write_text(
+            "{-# LANGUAGE GHC2021 #-}\n"
+            "module Outline (main, specExamples) where\n"
+            "import SpecPrelude\n"
+            "import qualified GhDomain.DeclMod as DeclMod\n"
+            "specExamples :: [(String, String)]\n"
+            'specExamples = [("calc", show (DeclMod.calcDamage 7)), ("step", DeclMod.pendingStep "ctx")]\n'
+            "main :: IO ()\n"
+            "main = verifySpecs [DeclMod.spec] specExamples\n",
+            encoding="utf-8",
+        )
+        if cmd_check(nix_root, nix_specs, no_ghc=False) != 0:
+            failures.append("Expected Nix-style SpecPrelude & Declarative spec to pass cmd_check")
+        if cmd_check_anchors(nix_root, nix_specs, strict=True) != 0:
+            failures.append("Expected Nix-style deliverables to pass check-anchors --strict")
+        if cmd_run(nix_root, nix_specs) != 0:
+            failures.append("Expected Nix-style Outline.main IO () to pass cmd_run")
+        ghc_bin = shutil.which("ghc")
+        if ghc_bin:
+            st_proc = subprocess.run(
+                [ghc_bin, "-e", "Outline.main", f"-i{nix_specs}", str(nix_specs / "Outline.hs")],
+                cwd=str(nix_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if st_proc.returncode != 0 or "[spec-verify:PASS]" not in st_proc.stdout:
+                failures.append(f"Expected standalone ghc -e Outline.main to pass, got rc={st_proc.returncode}\n{st_proc.stdout}\n{st_proc.stderr}")
+            if _find_leaked_artifacts(nix_root, nix_specs):
+                failures.append("Expected standalone ghc -e Outline.main to leave zero .hi/.o artifacts")
+            # Compile-time undefined trap: open import SpecPrelude (GHC ambiguity error).
+            trap_open = nix_root / "TrapOpen.hs"
+            trap_open.write_text("module TrapOpen where\nimport SpecPrelude\nf :: Int\nf = undefined\n", encoding="utf-8")
+            if not run_ghc_check(nix_root, nix_specs, [nix_specs / "SpecPrelude.hs", trap_open]):
+                failures.append("Expected open `import SpecPrelude` to block bare `undefined` in GHC")
+            # Compile-time undefined trap: NoImplicitPrelude (custom TypeError message).
+            trap_noimp = nix_root / "TrapNoImp.hs"
+            trap_noimp.write_text(
+                "{-# LANGUAGE NoImplicitPrelude #-}\nmodule TrapNoImp where\nimport SpecPrelude\nf :: Int\nf = undefined\n",
+                encoding="utf-8",
+            )
+            trap_noimp_errs = run_ghc_check(nix_root, nix_specs, [nix_specs / "SpecPrelude.hs", trap_noimp])
+            if not trap_noimp_errs or "disallowed in specs" not in "\n".join(trap_noimp_errs):
+                failures.append(f"Expected NoImplicitPrelude custom TypeError for undefined, got: {trap_noimp_errs}")
+        # Negative runtime checks via Outline.main.
+        bad_nix = nix_root / "bad_outline"
+        bad_nix.mkdir(parents=True)
+        for bname, bbody in (
+            ("empty_leaf", 'verifySpecs [] [("e", leaf "   ")]'),
+            ("bad_req", 'verifySpecs [] [("r", show (requires False "nope" (1 :: Int)))]'),
+            ("bad_ens", 'verifySpecs [] [("e", show (ensures (> 0) "pos" (-1 :: Int)))]'),
+            ("bad_assert", 'verifySpecs [mkSpec "Bad" |> withAssertions [Assert "bad" False]] []'),
+            ("missing_tgt", 'verifySpecs [mkSpec "Bad" |> withOutputs [TargetFile "crates/missing.rs"]] []'),
+            ("missing_sym", 'verifySpecs [mkSpec "Bad" |> withOutputs [TargetFile "crates/gh_domain/src/decl_mod.rs", MustExport ["NoSuchSym"]]] []'),
+            ("missing_schema", 'verifySpecs [mkSpec "Bad" |> withOutputs [TargetFile "crates/gh_domain/src/decl_mod.rs", JsonSchema "NoSuchSchema"]] []'),
+            ("missing_asset", 'verifySpecs [mkSpec "Bad" |> withOutputs [AssetFile "assets/missing.bin"]] []'),
+        ):
+            bdir = bad_nix / bname
+            bdir.mkdir(parents=True)
+            (bdir / "SpecPrelude.hs").write_text(EXTRACT_PRELUDE_SRC, encoding="utf-8")
+            (bdir / "Outline.hs").write_text(
+                f"module Outline (main) where\nimport SpecPrelude\nmain :: IO ()\nmain = {bbody}\n",
+                encoding="utf-8",
+            )
+            if cmd_run(nix_root, bdir) == 0:
+                failures.append(f"Expected negative verifySpecs scenario `{bname}` to fail")
+        # Missing deliverable symbol must also fail check-anchors --strict.
+        miss_anc = bad_nix / "missing_sym"
+        if cmd_check_anchors(nix_root, miss_anc, strict=True) == 0:
+            failures.append("Expected check-anchors --strict to fail on missing MustExport symbol")
+        # Declarative protection under resolve while AutoInventory sibling updates normally.
+        (nix_src / "decl_mod.rs").write_text(
+            "#[derive(schemars::JsonSchema)]\npub struct HeroState { pub hp: i32 }\npub fn hero_step() {}\npub fn trivial_getter() -> bool { true }\n",
+            encoding="utf-8",
+        )
+        (nix_src / "auto_mod.rs").write_text("pub fn auto_fn() {}\npub fn auto_extra() {}\n", encoding="utf-8")
+        if cmd_resolve(nix_root, nix_specs, scope="domain", verify=False) != 0:
+            failures.append("Expected resolve on mixed Declarative + AutoInventory project to pass")
+        if decl_spec_path.read_text(encoding="utf-8") != decl_spec_src:
+            failures.append("Expected Declarative spec to remain byte-for-byte unchanged after resolve")
+        if "autoExtra" not in (decl_dir / "AutoMod.hs").read_text(encoding="utf-8"):
+            failures.append("Expected AutoInventory sibling spec to track new auto_extra function")
+
+        # Verify `specProjectConfig` in SpecPrelude.hs works without any spec_headers.ini file.
+        cfg_root = root / "prelude_cfg_proj"
+        cfg_src = cfg_root / "crates" / "gh_domain" / "src"
+        cfg_src.mkdir(parents=True)
+        (cfg_src / "lib.rs").write_text("pub mod kept;\n", encoding="utf-8")
+        (cfg_src / "skip_me.rs").write_text("pub fn skipped() {}\n", encoding="utf-8")
+        (cfg_src / "kept.rs").write_text("pub fn kept_fn() {}\n", encoding="utf-8")
+        cfg_specs = cfg_root / DEFAULT_SPEC_DIR
+        cfg_specs.mkdir(parents=True)
+        custom_prelude = (
+            EXTRACT_PRELUDE_SRC.replace(
+                'roots = ["crates/*/src", "packages/*/src", "src"]',
+                'roots = ["crates/*/src"]',
+            )
+            .replace('extensions = [".rs", ".hs"]', 'extensions = [".rs"]')
+            .replace('stripDirs = ["crates", "packages", "src"]', 'stripDirs = ["crates", "src"]')
+            .replace("exclude = []", 'exclude = ["lib.rs", "skip_me.rs"]')
+        )
+        (cfg_specs / "SpecPrelude.hs").write_text(custom_prelude, encoding="utf-8")
+        loaded_cfg = load_spec_config(cfg_root)
+        if loaded_cfg.exclude != ["lib.rs", "skip_me.rs"] or loaded_cfg.extensions != [".rs"]:
+            failures.append(f"Expected load_spec_config to read SpecPrelude.specProjectConfig, got {loaded_cfg}")
+        (cfg_specs / "Placeholder.hs").write_text(
+            "module Placeholder (p) where\nimport SpecPrelude\np :: Int\np = 1\n",
+            encoding="utf-8",
+        )
+        if cmd_resolve(cfg_root, cfg_specs, verify=False) != 0:
+            failures.append("Expected resolve using SpecPrelude.specProjectConfig (no .ini) to pass")
+        if (cfg_specs / "GhDomain" / "SkipMe.hs").exists() or (cfg_specs / "GhDomain" / "Lib.hs").exists():
+            failures.append("Expected SpecPrelude.specProjectConfig exclusions to skip lib.rs and skip_me.rs")
+        if not (cfg_specs / "GhDomain" / "Kept.hs").is_file():
+            failures.append("Expected SpecPrelude.specProjectConfig to generate GhDomain/Kept.hs")
+
     if failures:
         print("[spec-tool:SELFTEST-FAIL]")
         for f in failures:
             print("  " + f)
         return 1
-    print("[spec-tool:SELFTEST-PASS] checks=14 violations=0")
+    print("[spec-tool:SELFTEST-PASS] checks=15 violations=0")
     return 0
 
 
