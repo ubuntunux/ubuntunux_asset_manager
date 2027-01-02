@@ -2,8 +2,9 @@
 """Outliner-style compilable Haskell Super Header (`spec_headers/*.hs`) tool.
 
 Subcommands:
-  check          Verify <= 200 LOC, Simple Algebraic Subset, purity, @target paths,
-                 and zero-warning `ghc --make -fno-code` compilation (no .hi/.o leaks).
+  check          Validate intent clarity (no ambiguous undefined/error TODO/empty leaf,
+                 no deferred type errors) and syntax/type `ghc --make -fno-code`
+                 compilation (no .hi/.o leaks).
   build          Compile & link spec_headers/*.hs into a native binary via `ghc --make`
                  (no .hi/.o leaks unless --out is specified).
   run            Evaluate Outline.specExamples or a 1-line pure Haskell expression
@@ -59,7 +60,7 @@ class SpecConfig:
     extensions: List[str] = field(default_factory=lambda: [".rs", ".hs"])
     strip_dirs: List[str] = field(default_factory=lambda: ["crates", "packages", "src"])
     exclude: List[str] = field(default_factory=list)
-    max_loc: int = MAX_SPEC_LOC
+    max_loc: int = 0
 
 
 def _split_csv(raw: str) -> List[str]:
@@ -87,7 +88,7 @@ def load_spec_config(root: pathlib.Path, spec_dir_override: Optional[str] = None
             if "exclude" in sec:
                 cfg.exclude = _split_csv(sec["exclude"])
             if "max_loc" in sec and sec["max_loc"].strip():
-                cfg.max_loc = max(1, int(sec["max_loc"].strip()))
+                cfg.max_loc = max(0, int(sec["max_loc"].strip()))
     if spec_dir_override:
         cfg.spec_dir = spec_dir_override
     return cfg
@@ -95,8 +96,6 @@ def load_spec_config(root: pathlib.Path, spec_dir_override: Optional[str] = None
 GHC_FLAGS = [
     "--make",
     "-fno-code",
-    "-Wall",
-    "-Werror",
     "-Wno-ambiguous-fields",
     "-XGHC2021",
     "-XOverloadedRecordDot",
@@ -105,33 +104,12 @@ GHC_FLAGS = [
 ]
 GHC_BUILD_FLAGS = [f for f in GHC_FLAGS if f != "-fno-code"]
 
-FORBIDDEN_EXTENSIONS = {
-    "TemplateHaskell",
-    "QuasiQuotes",
-    "TypeFamilies",
-    "GADTs",
-    "DataKinds",
-    "PolyKinds",
-    "RankNTypes",
-    "UndecidableInstances",
-    "AllowAmbiguousTypes",
-}
-
-ALLOWED_WNO = {"-Wno-ambiguous-fields"}
-
-IMPURE_IMPORT_RE = re.compile(
-    r"^import\s+(?:qualified\s+)?"
-    r"(?:System\.IO|GHC\.IO\.Unsafe|Data\.IORef|Control\.Concurrent|"
-    r"System\.Environment|System\.Directory|System\.Process|Foreign)\b"
-)
-UNSAFE_PERFORM_IO_RE = re.compile(r"\bunsafePerformIO\b")
-IO_TYPE_RE = re.compile(r"\bIO\b")
 BARE_UNDEFINED_RE = re.compile(r"\bundefined\b(?!\s*::)")
 ERROR_TODO_RE = re.compile(
     r'\berror\s+"(?:TODO|FIXME|unimplemented|not implemented|stub)\b',
     re.IGNORECASE,
 )
-LANG_PRAGMA_RE = re.compile(r"\{-#\s*LANGUAGE\b(.*?)#-\}", re.DOTALL | re.IGNORECASE)
+EMPTY_LEAF_RE = re.compile(r'\bleaf(?:On)?\b[^"\n]*?"\s*"')
 OPTIONS_GHC_RE = re.compile(r"\{-#\s*OPTIONS_GHC\b(.*?)#-\}", re.DOTALL | re.IGNORECASE)
 
 META_DOMAIN_RE = re.compile(r"^--\s*@spec-domain:\s*(.+?)\s*$")
@@ -567,54 +545,44 @@ def load_spec_modules(root: pathlib.Path, spec_dir: pathlib.Path) -> List[SpecMo
     return mods
 
 
-def audit_spec_file(root: pathlib.Path, fp: pathlib.Path, max_loc: int = MAX_SPEC_LOC) -> List[str]:
+def audit_spec_file(root: pathlib.Path, fp: pathlib.Path, max_loc: int = 0) -> List[str]:
+    _ = max_loc
     rel = str(fp.relative_to(root)).replace("\\", "/")
     text = fp.read_text(encoding="utf-8")
     hits: List[str] = []
-    lines = text.splitlines()
     is_prelude = fp.name == PRELUDE_NAME
-
-    if len(lines) > max_loc:
-        hits.append(f"{rel}:1: exceeds {max_loc} LOC outline cap ({len(lines)} LOC)")
-
-    for m in LANG_PRAGMA_RE.finditer(text):
-        ln = _line_of(text, m.start())
-        for ext in re.findall(r"\b[A-Za-z][A-Za-z0-9_]*\b", m.group(1)):
-            if ext in FORBIDDEN_EXTENSIONS:
-                hits.append(f"{rel}:{ln}: forbidden extension `{ext}` (keep Simple Algebraic Subset)")
 
     for m in OPTIONS_GHC_RE.finditer(text):
         ln = _line_of(text, m.start())
         for tok in m.group(1).split():
             if tok in ("-fdefer-type-errors", "-fdefer-typed-holes"):
                 hits.append(f"{rel}:{ln}: forbidden OPTIONS_GHC `{tok}`")
-            elif tok.startswith("-Wno-") and tok not in ALLOWED_WNO:
-                hits.append(f"{rel}:{ln}: unauthorized warning suppression `{tok}`")
 
     no_comments = strip_hs_comments_and_strings(text, strip_strings=False)
     code_only = strip_hs_comments_and_strings(text, strip_strings=True)
 
     for idx, line in enumerate(code_only.splitlines(), start=1):
-        impure_imp = bool(IMPURE_IMPORT_RE.search(line))
-        if impure_imp:
-            hits.append(f"{rel}:{idx}: impure/FFI import forbidden in {DEFAULT_SPEC_DIR}/: {lines[idx - 1].strip()}")
-        if UNSAFE_PERFORM_IO_RE.search(line):
-            hits.append(f"{rel}:{idx}: unsafePerformIO forbidden in {DEFAULT_SPEC_DIR}/")
-        if not impure_imp and IO_TYPE_RE.search(line):
-            hits.append(f"{rel}:{idx}: IO type forbidden in pure {DEFAULT_SPEC_DIR}/: {lines[idx - 1].strip()}")
         if BARE_UNDEFINED_RE.search(line):
-            hits.append(f"{rel}:{idx}: bare `undefined` forbidden in {DEFAULT_SPEC_DIR}/ (use `leaf`/`leafOn`)")
+            hits.append(
+                f"{rel}:{idx}: bare `undefined` is ambiguous; use `leaf`/`leafOn` with a concrete intent description"
+            )
 
     if not is_prelude:
         for idx, line in enumerate(no_comments.splitlines(), start=1):
             if ERROR_TODO_RE.search(line):
-                hits.append(f"{rel}:{idx}: use `leaf`/`leafOn` instead of `error \"TODO...\"`")
+                hits.append(
+                    f"{rel}:{idx}: use `leaf`/`leafOn` with a concrete intent description instead of `error \"TODO...\"`"
+                )
+            if EMPTY_LEAF_RE.search(line):
+                hits.append(
+                    f"{rel}:{idx}: empty leaf/leafOn description is ambiguous; describe the intent"
+                )
 
     mod = parse_spec_text(rel, text)
     if not is_prelude:
         if mod.module_name == ENTRY_MODULE_NAME and ENTRY_FN_NAME not in mod.functions:
             hits.append(
-                f"{rel}:1: `{ENTRY_MODULE_NAME}` must declare a pure `{ENTRY_FN_NAME}` entry function"
+                f"{rel}:1: `{ENTRY_MODULE_NAME}` must declare a `{ENTRY_FN_NAME}` entry function"
             )
 
     return hits
@@ -714,7 +682,7 @@ def _compile_and_link_runner(
 
 
 def _audit_all_specs(
-    root: pathlib.Path, spec_dir: pathlib.Path, max_loc: int = MAX_SPEC_LOC
+    root: pathlib.Path, spec_dir: pathlib.Path, max_loc: int = 0
 ) -> Tuple[List[pathlib.Path], List[str]]:
     if not spec_dir.is_dir():
         return [], [f"missing directory: {spec_dir}"]
@@ -733,8 +701,7 @@ EXTRACT_PRELUDE_SRC = """{-# LANGUAGE GHC2021 #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 
 -- | Minimal prelude for outliner-style compilable Haskell Super Headers (`spec_headers/*.hs`).
--- Uses zero external dependencies (`base` only) and keeps specs inside the
--- Simple Algebraic Subset so they remain portable to Rust, Haskell, or TypeScript.
+-- Uses zero external dependencies (`base` only) and focuses on clear intent expression.
 module SpecPrelude
   ( leaf
   , leafOn
@@ -1203,7 +1170,7 @@ def _ext_parse_hs(
     return _ExtModule(rel, spec_domain, hs_module, entry_fn, types, fns, anchors)
 
 
-def _ext_render_module(mod: _ExtModule, is_rust: bool, max_loc: int = MAX_SPEC_LOC) -> str:
+def _ext_render_module(mod: _ExtModule, is_rust: bool, max_loc: int = 0) -> str:
     local_names = {t.name for t in mod.types}
     map_ty = _ext_map_rs_type if is_rust else _ext_map_hs_type
     used_ctors: Set[str] = set()
@@ -1258,6 +1225,8 @@ def _ext_render_module(mod: _ExtModule, is_rust: bool, max_loc: int = MAX_SPEC_L
         return "\n".join(out).rstrip() + "\n"
 
     chosen_t, chosen_f = list(type_blocks), list(mod.fns)
+    if max_loc <= 0:
+        return _assemble(chosen_t, chosen_f, 0)
     truncated = 0
     budget = max(1, min(max_loc, EXTRACT_MAX_LOC if max_loc >= MAX_SPEC_LOC else max_loc))
     while True:
@@ -2297,14 +2266,18 @@ def _resolve_sync_custom_body(
                     notes.append(f"removed {fn.name}")
                     body_changed = True
 
-    # 2. Add new auto-leaf stubs for uncovered functions (stay within max_loc budget).
+    # 2. Add new auto-leaf stubs for uncovered functions (stay within max_loc budget when set).
     added_any = False
-    budget = max(1, min(cfg.max_loc, EXTRACT_MAX_LOC if cfg.max_loc >= MAX_SPEC_LOC else cfg.max_loc))
+    budget = (
+        max(1, min(cfg.max_loc, EXTRACT_MAX_LOC if cfg.max_loc >= MAX_SPEC_LOC else cfg.max_loc))
+        if cfg.max_loc > 0
+        else None
+    )
     for ef in parsed.fns:
         candidates = {ef.hs_name, ef.src_name, _ext_camel(ef.src_name)}
         if any(c in cur_mod.functions for c in candidates):
             continue
-        if len(lines) + 3 > budget:
+        if budget is not None and len(lines) + 3 > budget:
             continue
         if lines and lines[-1].strip():
             lines.append("")
@@ -2804,7 +2777,7 @@ def cmd_check(
     root: pathlib.Path,
     spec_dir: pathlib.Path,
     no_ghc: bool,
-    max_loc: int = MAX_SPEC_LOC,
+    max_loc: int = 0,
 ) -> int:
     if not spec_dir.is_dir():
         print(f"[spec-check:FAIL] missing directory: {spec_dir}")
@@ -3717,31 +3690,57 @@ def run_self_test() -> int:
         if diff_res["affected_targets"] != ["src/demo.rs"]:
             failures.append(f"Expected affected_targets=['src/demo.rs'], got {diff_res['affected_targets']}")
 
-        # 5. negative check guards: >200 LOC, forbidden extension, System.IO, IO type, undefined;
-        # missing @target emits [WARN] and still passes `check`.
-        bad_file = specs / "BadSpec.hs"
-        cases = [
-            ("over_loc", "-- @target: src/demo.rs\nmodule BadSpec where\n" + ("\n" * 201)),
-            ("ext_gadts", "{-# LANGUAGE GADTs #-}\n-- @target: src/demo.rs\nmodule BadSpec where\n"),
-            ("impure_io", "-- @target: src/demo.rs\nmodule BadSpec where\nimport System.IO\n"),
-            ("io_type", "-- @target: src/demo.rs\nmodule BadSpec where\nf :: IO ()\nf = undefined\n"),
+        # 5. relaxed guards: >200 LOC, extensions, System.IO, IO () are allowed;
+        # ambiguous intent (undefined, error "TODO...", empty leaf, -fdefer-type-errors) still fails;
+        # missing @target still passes `check`.
+        flex_file = specs / "BadSpec.hs"
+        flex_src = (
+            "{-# LANGUAGE DataKinds #-}\n"
+            "{-# LANGUAGE GADTs #-}\n"
+            "{-# LANGUAGE GHC2021 #-}\n"
+            "{-# LANGUAGE TypeFamilies #-}\n"
+            "module BadSpec (Tag (..), Wrap (..), Elem, sideEffectSpec) where\n"
+            "import System.IO (Handle)\n"
+            "import SpecPrelude (leaf)\n"
+            "data Tag = A | B\n"
+            "data Wrap (t :: Tag) where\n"
+            "  WrapA :: Int -> Wrap 'A\n"
+            "  WrapB :: String -> Wrap 'B\n"
+            "type family Elem a where\n"
+            "  Elem [x] = x\n"
+            "sideEffectSpec :: Handle -> IO ()\n"
+            'sideEffectSpec _ = leaf "Flush state to handle"\n'
+            + ("\n" * 205)
+        )
+        flex_file.write_text(flex_src, encoding="utf-8")
+        flex_hits = audit_spec_file(root, flex_file)
+        if flex_hits:
+            failures.append(f"Expected 0 audit violations for >200 LOC/extensions/IO, got {flex_hits}")
+        if cmd_check(root, specs, no_ghc=False) != 0:
+            failures.append("Expected >200 LOC spec with GADTs/DataKinds/TypeFamilies/IO to PASS `check`")
+
+        ambiguous_cases = [
+            ("bare_undefined", "module BadSpec where\nf :: Int\nf = undefined\n"),
+            ("error_todo", "module BadSpec where\nf :: Int\nf = error \"TODO implement\"\n"),
+            ("empty_leaf", "module BadSpec where\nimport SpecPrelude (leaf)\nf :: Int\nf = leaf \"\"\n"),
+            ("empty_leaf_on", "module BadSpec where\nimport SpecPrelude (leafOn)\nf :: Int -> Int\nf x = leafOn x \"   \"\n"),
+            ("defer_type_errors", "{-# OPTIONS_GHC -fdefer-type-errors #-}\nmodule BadSpec where\n"),
         ]
-        for label, body in cases:
-            bad_file.write_text(body, encoding="utf-8")
-            hits = audit_spec_file(root, bad_file)
+        for label, body in ambiguous_cases:
+            flex_file.write_text(body, encoding="utf-8")
+            hits = audit_spec_file(root, flex_file)
             if not hits:
                 failures.append(f"Expected audit violation for {label}, got 0")
         draft_src = (
             "{-# LANGUAGE GHC2021 #-}\n"
-            "module BadSpec (draftOnlyFn) where\n"
-            "import SpecPrelude (leaf)\n"
-            "draftOnlyFn :: Int -> Int\n"
-            'draftOnlyFn _ = leaf "Drafted function not yet in code"\n'
+            "module BadSpec where\n"
+            "draftUnused :: Int -> Int\n"
+            "draftUnused x = 1\n"
         )
-        bad_file.write_text(draft_src, encoding="utf-8")
+        flex_file.write_text(draft_src, encoding="utf-8")
         if cmd_check(root, specs, no_ghc=False) != 0:
-            failures.append("Expected pure-Haskell drafted spec with no @target to PASS `check`")
-        bad_file.unlink()
+            failures.append("Expected minimal draft spec with omitted export list and unused helper/param to PASS `check`")
+        flex_file.unlink()
 
         # 6. Outline.main validation + ordering + build + run (no Main.main collision).
         outline_missing_main = (
@@ -3753,8 +3752,8 @@ def run_self_test() -> int:
         )
         outline_path = specs / "Outline.hs"
         outline_path.write_text(outline_missing_main, encoding="utf-8")
-        if not any("must declare a pure `main` entry function" in h for h in audit_spec_file(root, outline_path)):
-            failures.append("Expected audit violation when Outline.hs omits pure `main`")
+        if not any("must declare a `main` entry function" in h for h in audit_spec_file(root, outline_path)):
+            failures.append("Expected audit violation when Outline.hs omits `main`")
 
         outline_src = (
             "{-# LANGUAGE GHC2021 #-}\n"
