@@ -8,8 +8,9 @@ Subcommands:
                  (no .hi/.o leaks unless --out is specified).
   run            Evaluate Outline.specExamples or a 1-line pure Haskell expression
                  with [EVAL] / [LEAF] output.
-  outline        Display hierarchical [EXPANDED] / [LEAF: "..."] function trees
-                 (--verbose traces real source call stacks to [TERMINAL]).
+  outline        Display full hierarchical spec ([EXPANDED]/[LEAF: "..."]) trees
+                 and actual source call stacks without summarization.
+  summary        Display compact hierarchical directory/module overview (`fns:` summary).
   diff           Parse git diff + untracked spec_headers/*.hs into structured Intent Delta
                  (TYPE_*, FN_DRILLED_DOWN, FN_COLLAPSED, FN_MODIFIED, affected @target).
   check-anchors  Check `-- @anchor: <path> :: sym1, sym2` drift against source files.
@@ -2870,10 +2871,36 @@ def _render_fn_tree(
         _render_fn_tree(callee, mod, global_fns, indent + 1, next_stack, lines, expand_imports=expand_imports)
 
 
+def _matches_file_filter(
+    mod: SpecModule,
+    file_filter: Optional[str],
+    spec_dir_rel: str = "",
+) -> bool:
+    if not file_filter:
+        return True
+    norm_filter = file_filter.replace("\\", "/").strip()
+    norm_rel = mod.rel_path.replace("\\", "/")
+    if norm_filter in (mod.module_name, norm_rel, pathlib.Path(norm_rel).name):
+        return True
+    if mod.module_name.startswith(f"{norm_filter}."):
+        return True
+    dir_prefix = norm_filter.rstrip("/")
+    if dir_prefix:
+        if norm_rel.startswith(f"{dir_prefix}/"):
+            return True
+        if spec_dir_rel:
+            base = spec_dir_rel.replace("\\", "/").strip("/")
+            rel_under = norm_rel[len(base) + 1 :] if norm_rel.startswith(f"{base}/") else norm_rel
+            if rel_under.startswith(f"{dir_prefix}/"):
+                return True
+    return False
+
+
 def build_outline_data(
     modules: Sequence[SpecModule],
     file_filter: Optional[str],
     expand_imports: bool = False,
+    spec_dir_rel: str = "",
 ) -> Dict[str, object]:
     global_fns: Dict[str, Tuple[SpecModule, DeclSpec]] = {}
     for m in modules:
@@ -2886,7 +2913,7 @@ def build_outline_data(
     for m in modules:
         if m.module_name == "SpecPrelude":
             continue
-        if file_filter and file_filter not in (m.module_name, m.rel_path, pathlib.Path(m.rel_path).name):
+        if not _matches_file_filter(m, file_filter, spec_dir_rel=spec_dir_rel):
             continue
         selected.append(m)
 
@@ -2940,6 +2967,359 @@ def build_outline_data(
     return {"modules": out_mods}
 
 
+def _wrap_csv_block(
+    first_prefix: str,
+    cont_prefix: str,
+    items: Sequence[str],
+    width: int = 100,
+) -> List[str]:
+    if not items:
+        return [first_prefix.rstrip()]
+    lines: List[str] = []
+    current = first_prefix
+    line_has_item = False
+    for idx, item in enumerate(items):
+        suffix = "," if idx + 1 < len(items) else ""
+        token = f"{item}{suffix}"
+        if line_has_item and len(current) + 1 + len(token) > width:
+            lines.append(current)
+            current = f"{cont_prefix}{token}"
+        elif line_has_item:
+            current = f"{current} {token}"
+        else:
+            current = f"{current}{token}"
+            line_has_item = True
+    lines.append(current)
+    return lines
+
+
+def _parse_indented_tree(lines: Sequence[str]) -> List[Tuple[str, List[Tuple[str, list]]]]:
+    roots: List[Tuple[str, List]] = []
+    stack: List[Tuple[int, List]] = []
+    item_re = re.compile(r"^(\s*)[-*]\s+(.*)$")
+    for line in lines:
+        m = item_re.match(line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        text = m.group(2)
+        children: List = []
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        if stack:
+            stack[-1][1].append((text, children))
+        else:
+            roots.append((text, children))
+        stack.append((indent, children))
+    return roots
+
+
+def _render_box_nodes(
+    nodes: Sequence[Tuple[str, List]],
+    prefix: str,
+    out: List[str],
+    has_more_siblings: bool = False,
+) -> None:
+    for idx, (text, children) in enumerate(nodes):
+        is_last = (idx == len(nodes) - 1) and not has_more_siblings
+        conn = "└── " if is_last else "├── "
+        child_prefix = prefix + ("    " if is_last else "│   ")
+        out.append(f"{prefix}{conn}{text}")
+        if children:
+            _render_box_nodes(children, child_prefix, out)
+
+
+def _build_dir_tree(
+    items: Sequence[Dict[str, object]],
+    spec_dir_rel: str,
+) -> Dict[str, object]:
+    root_node: Dict[str, object] = {"dirs": {}, "files": []}
+    base = spec_dir_rel.replace("\\", "/").strip("/")
+    for item in items:
+        rel = str(item.get("path", "")).replace("\\", "/")
+        sub: Optional[str] = None
+        if base and rel.startswith(f"{base}/"):
+            sub = rel[len(base) + 1 :]
+        if sub is not None:
+            dir_parts = sub.split("/")[:-1]
+        else:
+            dir_parts = str(item.get("module", "")).split(".")[:-1]
+        cur = root_node
+        for part in dir_parts:
+            dirs: Dict[str, Dict[str, object]] = cur["dirs"]  # type: ignore[assignment]
+            cur = dirs.setdefault(part, {"dirs": {}, "files": []})
+        files: List[Dict[str, object]] = cur["files"]  # type: ignore[assignment]
+        files.append(item)
+    return root_node
+
+
+def _count_dir_mods(node: Dict[str, object]) -> int:
+    files: List[Dict[str, object]] = node["files"]  # type: ignore[assignment]
+    dirs: Dict[str, Dict[str, object]] = node["dirs"]  # type: ignore[assignment]
+    return len(files) + sum(_count_dir_mods(child) for child in dirs.values())
+
+
+def _sorted_dir_entries(node: Dict[str, object]) -> List[Tuple[str, object]]:
+    files: List[Dict[str, object]] = node["files"]  # type: ignore[assignment]
+    dirs: Dict[str, Dict[str, object]] = node["dirs"]  # type: ignore[assignment]
+    sorted_files = sorted(
+        files,
+        key=lambda m: (
+            0 if m.get("module") == ENTRY_MODULE_NAME else (1 if m.get("entry") == ENTRY_FN_NAME else 2),
+            pathlib.Path(str(m.get("path", ""))).name,
+        ),
+    )
+    entries: List[Tuple[str, object]] = [("file", m) for m in sorted_files]
+    for dname in sorted(dirs.keys()):
+        entries.append(("dir", (dname, dirs[dname])))
+    return entries
+
+
+def _collect_source_call_graphs(
+    root: pathlib.Path,
+    selected: Sequence[SpecModule],
+) -> Dict[str, List[Dict[str, object]]]:
+    try:
+        mod_to_src, _ = _build_source_spec_map(root, scope="all")
+    except Exception:
+        mod_to_src = {}
+
+    def _resolved_targets(m: SpecModule) -> List[str]:
+        if m.targets:
+            return [t.replace("\\", "/") for t in m.targets]
+        mapped = mod_to_src.get(m.module_name)
+        if mapped is not None:
+            try:
+                return [mapped.relative_to(root).as_posix()]
+            except ValueError:
+                return []
+        return []
+
+    target_paths = [
+        (root / t).resolve()
+        for m in selected
+        for t in _resolved_targets(m)
+        if (root / t).is_file()
+    ]
+    if not target_paths:
+        return {}
+    by_file, fn_map = _cg_build_graph(root, target_paths)
+    graphs: Dict[str, List[Dict[str, object]]] = {}
+    for m in selected:
+        entries: List[Dict[str, object]] = []
+        for rel in _resolved_targets(m):
+            entries.append({"target": rel, "tree": _cg_render_file_tree(rel, by_file, fn_map)})
+        if entries:
+            graphs[m.module_name] = entries
+    return graphs
+
+
+def _format_module_header(
+    m: Dict[str, object],
+    prefix: str,
+    conn: str,
+    child_prefix: str,
+) -> List[str]:
+    fname = pathlib.Path(str(m.get("path", ""))).name
+    header = f"{fname} ({m.get('loc', 0)} LOC)"
+    if m.get("entry"):
+        header += f" [entry: {m['entry']}]"
+    if m.get("domain"):
+        header += f" [domain: {m['domain']}]"
+    types: List[str] = list(m.get("types", []))  # type: ignore[arg-type]
+    if types:
+        first_p = f"{prefix}{conn}{header} ── "
+        cont_p = f"{child_prefix}{' ' * (len(header) + 4)}"
+        return _wrap_csv_block(first_p, cont_p, types)
+    return [f"{prefix}{conn}{header}"]
+
+
+def format_outline_tree(
+    data: Dict[str, object],
+    spec_dir_label: str,
+    call_graphs: Optional[Dict[str, List[Dict[str, object]]]] = None,
+) -> List[str]:
+    items: List[Dict[str, object]] = list(data.get("modules", []))  # type: ignore[arg-type]
+    total_mods = len(items)
+    total_loc = sum(int(m.get("loc", 0)) for m in items)
+    mod_word = "module" if total_mods == 1 else "modules"
+    out = [f"{spec_dir_label.rstrip('/')}/ ({total_mods} {mod_word}, {total_loc:,} LOC)"]
+    if not items:
+        return out
+
+    tree = _build_dir_tree(items, spec_dir_label)
+
+    def _emit_node(node: Dict[str, object], prefix: str, depth: int) -> None:
+        entries = _sorted_dir_entries(node)
+        for idx, (kind, payload) in enumerate(entries):
+            is_last = idx == len(entries) - 1
+            conn = "└── " if is_last else "├── "
+            child_prefix = prefix + ("    " if is_last else "│   ")
+            if kind == "dir":
+                dname, dnode = payload  # type: ignore[misc]
+                cnt = _count_dir_mods(dnode)
+                mw = "module" if cnt == 1 else "modules"
+                out.append(f"{prefix}{conn}{dname}/ ({cnt} {mw})")
+                _emit_node(dnode, child_prefix, depth + 1)
+                if depth == 0 and not is_last:
+                    out.append(f"{prefix}│")
+                continue
+
+            m: Dict[str, object] = payload  # type: ignore[assignment]
+            out.extend(_format_module_header(m, prefix, conn, child_prefix))
+
+            parsed = _parse_indented_tree(m.get("tree", []))  # type: ignore[arg-type]
+            cg_entries = (call_graphs or {}).get(str(m.get("module", "")), [])
+            sections: List[Tuple[str, List[Tuple[str, List]]]] = []
+            if parsed or not cg_entries:
+                sec_lbl = (
+                    f"spec: (expanded={m.get('expanded', 0)} "
+                    f"leaf={m.get('leaves', 0)} "
+                    f"inline_leaf={m.get('inline_leaves', 0)})"
+                )
+                sections.append((sec_lbl, parsed))
+            for cg in cg_entries:
+                cg_tree = _parse_indented_tree(cg.get("tree", []))  # type: ignore[arg-type]
+                sections.append((f"calls: {cg['target']}", cg_tree))
+
+            for si, (sec_lbl, sec_nodes) in enumerate(sections):
+                s_last = si == len(sections) - 1
+                s_conn = "└── " if s_last else "├── "
+                s_child = child_prefix + ("    " if s_last else "│   ")
+                out.append(f"{child_prefix}{s_conn}{sec_lbl}")
+                if sec_nodes:
+                    _render_box_nodes(sec_nodes, s_child, out)
+
+            if depth == 0 and not is_last and entries[idx + 1][0] == "dir":
+                out.append(f"{prefix}│")
+
+    _emit_node(tree, "", 0)
+    return out
+
+
+def format_summary_tree(
+    data: Dict[str, object],
+    spec_dir_label: str,
+) -> List[str]:
+    items: List[Dict[str, object]] = list(data.get("modules", []))  # type: ignore[arg-type]
+    total_mods = len(items)
+    total_loc = sum(int(m.get("loc", 0)) for m in items)
+    mod_word = "module" if total_mods == 1 else "modules"
+    out = [f"{spec_dir_label.rstrip('/')}/ ({total_mods} {mod_word}, {total_loc:,} LOC)"]
+    if not items:
+        return out
+
+    tree = _build_dir_tree(items, spec_dir_label)
+
+    def _emit_node(node: Dict[str, object], prefix: str, depth: int) -> None:
+        entries = _sorted_dir_entries(node)
+        for idx, (kind, payload) in enumerate(entries):
+            is_last = idx == len(entries) - 1
+            conn = "└── " if is_last else "├── "
+            child_prefix = prefix + ("    " if is_last else "│   ")
+            if kind == "dir":
+                dname, dnode = payload  # type: ignore[misc]
+                cnt = _count_dir_mods(dnode)
+                mw = "module" if cnt == 1 else "modules"
+                out.append(f"{prefix}{conn}{dname}/ ({cnt} {mw})")
+                _emit_node(dnode, child_prefix, depth + 1)
+                if depth == 0 and not is_last:
+                    out.append(f"{prefix}│")
+                continue
+
+            m: Dict[str, object] = payload  # type: ignore[assignment]
+            out.extend(_format_module_header(m, prefix, conn, child_prefix))
+
+            parsed = _parse_indented_tree(m.get("tree", []))  # type: ignore[arg-type]
+            expanded_nodes: List[Tuple[str, List]] = []
+            flat_leaf_names: List[str] = []
+            for text, children in parsed:
+                is_special = (
+                    bool(children)
+                    or "[ENTRY" in text
+                    or "[EXPANDED]" in text
+                    or "[REF" in text
+                    or "[CYCLE]" in text
+                )
+                if is_special:
+                    expanded_nodes.append((text, children))
+                else:
+                    flat_leaf_names.append(text.split(" [", 1)[0])
+            if expanded_nodes:
+                _render_box_nodes(
+                    expanded_nodes,
+                    child_prefix,
+                    out,
+                    has_more_siblings=bool(flat_leaf_names),
+                )
+            if flat_leaf_names:
+                label = "fns: " if not expanded_nodes else "leaves: "
+                out.extend(
+                    _wrap_csv_block(
+                        f"{child_prefix}└── {label}",
+                        f"{child_prefix}    {' ' * len(label)}",
+                        flat_leaf_names,
+                    )
+                )
+            if depth == 0 and not is_last and entries[idx + 1][0] == "dir":
+                out.append(f"{prefix}│")
+
+    _emit_node(tree, "", 0)
+    return out
+
+
+def format_verbose_outline_tree(
+    out_mods: Sequence[Dict[str, object]],
+    spec_dir_label: str,
+) -> List[str]:
+    total_mods = len(out_mods)
+    mod_word = "module" if total_mods == 1 else "modules"
+    out = [f"{spec_dir_label.rstrip('/')}/ ({total_mods} {mod_word}, verbose call graph)"]
+    if not out_mods:
+        return out
+
+    tree = _build_dir_tree(out_mods, spec_dir_label)
+
+    def _emit_node(node: Dict[str, object], prefix: str, depth: int) -> None:
+        entries = _sorted_dir_entries(node)
+        for idx, (kind, payload) in enumerate(entries):
+            is_last = idx == len(entries) - 1
+            conn = "└── " if is_last else "├── "
+            child_prefix = prefix + ("    " if is_last else "│   ")
+            if kind == "dir":
+                dname, dnode = payload  # type: ignore[misc]
+                cnt = _count_dir_mods(dnode)
+                mw = "module" if cnt == 1 else "modules"
+                out.append(f"{prefix}{conn}{dname}/ ({cnt} {mw})")
+                _emit_node(dnode, child_prefix, depth + 1)
+                if depth == 0 and not is_last:
+                    out.append(f"{prefix}│")
+                continue
+
+            m: Dict[str, object] = payload  # type: ignore[assignment]
+            fname = pathlib.Path(str(m.get("path", ""))).name
+            targets: List[Dict[str, object]] = list(m.get("targets", []))  # type: ignore[arg-type]
+            if len(targets) == 1:
+                entry = targets[0]
+                out.append(f"{prefix}{conn}{fname} → {entry['target']}")
+                _render_box_nodes(_parse_indented_tree(entry["tree"]), child_prefix, out)  # type: ignore[arg-type]
+            elif len(targets) > 1:
+                out.append(f"{prefix}{conn}{fname}")
+                for ti, entry in enumerate(targets):
+                    t_last = ti == len(targets) - 1
+                    t_conn = "└── " if t_last else "├── "
+                    t_child = child_prefix + ("    " if t_last else "│   ")
+                    out.append(f"{child_prefix}{t_conn}@target: {entry['target']}")
+                    _render_box_nodes(_parse_indented_tree(entry["tree"]), t_child, out)  # type: ignore[arg-type]
+            else:
+                out.append(f"{prefix}{conn}{fname} (no @target)")
+            if depth == 0 and not is_last and entries[idx + 1][0] == "dir":
+                out.append(f"{prefix}│")
+
+    _emit_node(tree, "", 0)
+    return out
+
+
 def cmd_outline(
     root: pathlib.Path,
     spec_dir: pathlib.Path,
@@ -2949,69 +3329,69 @@ def cmd_outline(
     verbose: bool = False,
 ) -> int:
     mods = load_spec_modules(root, spec_dir)
-    if verbose:
-        mod_to_src, _ = _build_source_spec_map(root, scope="all")
-        selected = [
-            m
-            for m in mods
-            if m.module_name != "SpecPrelude"
-            and (not file_filter or file_filter in (m.module_name, m.rel_path, pathlib.Path(m.rel_path).name))
-        ]
-        selected.sort(
-            key=lambda m: (
-                0 if m.module_name == ENTRY_MODULE_NAME else (1 if ENTRY_FN_NAME in m.functions else 2),
-                m.module_name,
-            )
+    try:
+        spec_dir_label = spec_dir.relative_to(root).as_posix()
+    except ValueError:
+        spec_dir_label = spec_dir.name
+    selected = [
+        m
+        for m in mods
+        if m.module_name != "SpecPrelude"
+        and _matches_file_filter(m, file_filter, spec_dir_rel=spec_dir_label)
+    ]
+    selected.sort(
+        key=lambda m: (
+            0 if m.module_name == ENTRY_MODULE_NAME else (1 if ENTRY_FN_NAME in m.functions else 2),
+            m.module_name,
         )
-
-        def _resolved_targets(m: SpecModule) -> List[str]:
-            if m.targets:
-                return [t.replace("\\", "/") for t in m.targets]
-            mapped = mod_to_src.get(m.module_name)
-            return [mapped.relative_to(root).as_posix()] if mapped is not None else []
-
-        target_paths = [
-            (root / t).resolve()
+    )
+    if verbose and as_json:
+        call_graphs = _collect_source_call_graphs(root, selected)
+        out_mods = [
+            {
+                "module": m.module_name,
+                "path": m.rel_path,
+                "targets": call_graphs.get(m.module_name, []),
+            }
             for m in selected
-            for t in _resolved_targets(m)
-            if (root / t).is_file()
         ]
-        by_file, fn_map = _cg_build_graph(root, target_paths)
-        out_mods = []
-        for m in selected:
-            target_entries = []
-            for rel in _resolved_targets(m):
-                target_entries.append({"target": rel, "tree": _cg_render_file_tree(rel, by_file, fn_map)})
-            out_mods.append({"module": m.module_name, "path": m.rel_path, "targets": target_entries})
-        if as_json:
-            print(json.dumps({"verbose": True, "modules": out_mods}, indent=2, ensure_ascii=False))
-            return 0
-        for m in out_mods:
-            print(f"=== {m['module']} ({m['path']}) ===")
-            for entry in m["targets"]:  # type: ignore[index]
-                print(f"  @target: {entry['target']}")
-                for line in entry["tree"]:
-                    print(line)
+        print(json.dumps({"verbose": True, "modules": out_mods}, indent=2, ensure_ascii=False))
         return 0
-    data = build_outline_data(mods, file_filter, expand_imports=expand_imports)
+    data = build_outline_data(
+        mods,
+        file_filter,
+        expand_imports=expand_imports,
+        spec_dir_rel=spec_dir_label,
+    )
     if as_json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return 0
-    for m in data["modules"]:  # type: ignore[index]
-        print(f"=== {m['module']} ({m['path']}, {m['loc']} LOC) ===")
-        if m["domain"]:
-            print(f"  domain: {m['domain']}")
-        if m.get("entry"):
-            print(f"  entry: {m['entry']}")
-        if m["targets"]:
-            print(f"  targets: {', '.join(m['targets'])}")
-        if m["types"]:
-            print(f"  types: {', '.join(m['types'])}")
-        print(
-            f"  nodes: expanded={m['expanded']} leaf={m['leaves']} inline_leaf={m['inline_leaves']}"
-        )
-        for line in m["tree"]:
-            print(line)
+    call_graphs = _collect_source_call_graphs(root, selected)
+    print("\n".join(format_outline_tree(data, spec_dir_label, call_graphs=call_graphs)))
+    return 0
+
+
+def cmd_summary(
+    root: pathlib.Path,
+    spec_dir: pathlib.Path,
+    file_filter: Optional[str],
+    as_json: bool,
+) -> int:
+    mods = load_spec_modules(root, spec_dir)
+    try:
+        spec_dir_label = spec_dir.relative_to(root).as_posix()
+    except ValueError:
+        spec_dir_label = spec_dir.name
+    data = build_outline_data(
+        mods,
+        file_filter,
+        expand_imports=False,
+        spec_dir_rel=spec_dir_label,
+    )
+    if as_json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    print("\n".join(format_summary_tree(data, spec_dir_label)))
     return 0
 
 
@@ -3720,12 +4100,117 @@ def run_self_test() -> int:
         if not hyph_menu.is_file() or "module DlvApp.App.Menu" not in hyph_menu.read_text(encoding="utf-8"):
             failures.append(f"Expected DlvApp/App/Menu.hs with `module DlvApp.App.Menu`, got {[p.relative_to(hyph_specs).as_posix() for p in hyph_specs.rglob('*.hs')]}")
 
+        # 13. Full box-drawing outline (all [LEAF] intents + source call graphs), summary subcommand, and prefix filter.
+        fmt_data = {
+            "modules": [
+                {
+                    "module": "Outline",
+                    "path": "spec_headers/Outline.hs",
+                    "domain": "",
+                    "entry": "main",
+                    "loc": 20,
+                    "targets": [],
+                    "types": ["OutlineState"],
+                    "expanded": 0,
+                    "leaves": 1,
+                    "inline_leaves": 0,
+                    "tree": ['  - main [ENTRY / LEAF: "Top-level"]'],
+                },
+                {
+                    "module": "Pkg.Sub.Mod",
+                    "path": "spec_headers/Pkg/Sub/Mod.hs",
+                    "domain": "",
+                    "entry": None,
+                    "loc": 42,
+                    "targets": [],
+                    "types": ["Alpha", "Beta"],
+                    "expanded": 1,
+                    "leaves": 2,
+                    "inline_leaves": 0,
+                    "tree": [
+                        "  - run [EXPANDED]",
+                        '    - helper [LEAF: "Do work"]',
+                        '  - extra [LEAF: "Extra fn"]',
+                    ],
+                },
+            ]
+        }
+        fmt_calls = {
+            "Pkg.Sub.Mod": [
+                {
+                    "target": "src/mod.rs",
+                    "tree": [
+                        "  - entry [ENTRY]",
+                        "    - helper_a [TERMINAL]",
+                        "    - leaf_fn [TERMINAL]",
+                    ],
+                }
+            ]
+        }
+        full_txt = "\n".join(format_outline_tree(fmt_data, "spec_headers", call_graphs=fmt_calls))
+        for tok in (
+            "spec_headers/ (2 modules, 62 LOC)",
+            "├── Outline.hs (20 LOC) [entry: main] ── OutlineState",
+            "└── Pkg/ (1 module)",
+            "    └── Sub/ (1 module)",
+            "        └── Mod.hs (42 LOC) ── Alpha, Beta",
+            "├── spec: (expanded=1 leaf=2 inline_leaf=0)",
+            "│   ├── run [EXPANDED]",
+            '│   │   └── helper [LEAF: "Do work"]',
+            '│   └── extra [LEAF: "Extra fn"]',
+            "└── calls: src/mod.rs",
+            "    └── entry [ENTRY]",
+            "        ├── helper_a [TERMINAL]",
+            "        └── leaf_fn [TERMINAL]",
+        ):
+            if tok not in full_txt:
+                failures.append(f"Expected `{tok}` in full outline tree, got:\n{full_txt}")
+        if "fns:" in full_txt or "leaves:" in full_txt:
+            failures.append(f"Full outline must NOT summarize into fns:/leaves:, got:\n{full_txt}")
+        summary_txt = "\n".join(format_summary_tree(fmt_data, "spec_headers"))
+        for tok in (
+            "spec_headers/ (2 modules, 62 LOC)",
+            "├── run [EXPANDED]",
+            '│   └── helper [LEAF: "Do work"]',
+            "└── leaves: extra",
+        ):
+            if tok not in summary_txt:
+                failures.append(f"Expected `{tok}` in summary tree, got:\n{summary_txt}")
+        v_txt = "\n".join(format_verbose_outline_tree(
+            [{"module": "Pkg.Sub.Mod", "path": "spec_headers/Pkg/Sub/Mod.hs", "targets": fmt_calls["Pkg.Sub.Mod"]}],
+            "spec_headers",
+        ))
+        for tok in ("├── ", "└── ", "Mod.hs → src/mod.rs", "entry [ENTRY]", "leaf_fn [TERMINAL]"):
+            if tok not in v_txt:
+                failures.append(f"Expected `{tok}` in verbose outline tree, got:\n{v_txt}")
+        pkg_root = root / "pkg_filter_proj"
+        pkg_sub = pkg_root / "spec_headers" / "Pkg" / "Sub"
+        pkg_sub.mkdir(parents=True)
+        (pkg_sub / "Mod.hs").write_text(
+            "module Pkg.Sub.Mod (f) where\nimport SpecPrelude (leaf)\nf :: Int -> Int\nf _ = leaf \"x\"\n",
+            encoding="utf-8",
+        )
+        (pkg_root / "spec_headers" / "Other.hs").write_text(
+            "module Other (g) where\nimport SpecPrelude (leaf)\ng :: Int -> Int\ng _ = leaf \"y\"\n",
+            encoding="utf-8",
+        )
+        pkg_filtered = build_outline_data(
+            load_spec_modules(pkg_root, pkg_root / "spec_headers"),
+            "Pkg",
+            spec_dir_rel="spec_headers",
+        )
+        pkg_names = [m["module"] for m in pkg_filtered["modules"]]  # type: ignore[index]
+        if pkg_names != ["Pkg.Sub.Mod"]:
+            failures.append(f"Expected directory prefix filter 'Pkg' to match ['Pkg.Sub.Mod'], got {pkg_names}")
+        if cmd_summary(pkg_root, pkg_root / "spec_headers", file_filter="Pkg", as_json=False) != 0:
+            failures.append("Expected `cmd_summary` to succeed on directory prefix filter 'Pkg'")
+
     if failures:
         print("[spec-tool:SELFTEST-FAIL]")
         for f in failures:
             print("  " + f)
         return 1
-    print("[spec-tool:SELFTEST-PASS] checks=12 violations=0")
+    print("[spec-tool:SELFTEST-PASS] checks=13 violations=0")
     return 0
 
 
@@ -3750,11 +4235,22 @@ def main(
     p_run.add_argument("expr", nargs="?", default=None, help="Optional 1-line pure Haskell expression.")
     p_run.add_argument("-m", "--module", type=str, default=None, help="Restrict scope to a single spec module.")
 
-    p_out = sub.add_parser("outline", help="Print hierarchical [EXPANDED]/[LEAF] tree.")
-    p_out.add_argument("--file", type=str, default=None, help="Filter by module or filename.")
+    p_out = sub.add_parser(
+        "outline",
+        help="Print full hierarchical spec ([EXPANDED]/[LEAF]) and source call-graph tree.",
+    )
+    p_out.add_argument("--file", type=str, default=None, help="Filter by module, filename, or directory prefix.")
     p_out.add_argument("--expand-imports", action="store_true", help="Recursively expand imported spec functions.")
-    p_out.add_argument("--verbose", action="store_true", help="Trace full source call stacks down to terminal functions.")
+    p_out.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Accepted for compatibility; full source call graphs are included by default (use with --json for call-graph-only JSON).",
+    )
     p_out.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_sum = sub.add_parser("summary", help="Print compact hierarchical directory/module overview.")
+    p_sum.add_argument("--file", type=str, default=None, help="Filter by module, filename, or directory prefix.")
+    p_sum.add_argument("--json", action="store_true", help="Output JSON.")
 
     p_dif = sub.add_parser("diff", help="Summarize spec git diff as Intent Delta.")
     p_dif.add_argument("--base", type=str, default="HEAD", help="Git base ref.")
@@ -3808,6 +4304,13 @@ def main(
             as_json=args.json,
             expand_imports=args.expand_imports,
             verbose=args.verbose,
+        )
+    if args.cmd == "summary":
+        return cmd_summary(
+            root,
+            spec_dir,
+            file_filter=args.file,
+            as_json=args.json,
         )
     if args.cmd == "diff":
         return cmd_diff(root, spec_dir, base=args.base, staged=args.staged, as_json=args.json)
