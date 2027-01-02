@@ -48,16 +48,23 @@ void main() {
         float d = textureLod(u_hiz, uv, 0.0).r;
         col = vec3(pow(clamp(d, 0.0, 1.0), 0.35));
     } else if (mode == 7u) {
-        float d = texture(u_csm, vec3(uv, 0.0)).r;
+        // 2x2 atlas showing all 4 CSM cascades with contrast-stretched depth + caster edge highlight.
+        vec2 q = uv * 2.0;
+        float layer = floor(q.x) + floor(q.y) * 2.0;
+        vec2 luv = fract(q);
+        float d = texture(u_csm, vec3(luv, layer)).r;
         if (d < 0.9999) {
             vec2 ts = 1.0 / max(vec2(textureSize(u_csm, 0).xy), vec2(1.0));
-            float dr = texture(u_csm, vec3(uv + vec2(ts.x * 2.0, 0.0), 0.0)).r;
-            float du = texture(u_csm, vec3(uv + vec2(0.0, ts.y * 2.0), 0.0)).r;
-            float edge = clamp((abs(d - dr) + abs(d - du)) * 65.0, 0.0, 0.55);
-            float base = clamp((0.76 - d) * 6.5, 0.05, 0.92);
-            col = vec3(clamp(base + edge, 0.04, 1.0));
+            float dr = texture(u_csm, vec3(luv + vec2(ts.x * 2.0, 0.0), layer)).r;
+            float du = texture(u_csm, vec3(luv + vec2(0.0, ts.y * 2.0), layer)).r;
+            float edge = clamp((abs(d - dr) + abs(d - du)) * 85.0, 0.0, 0.85);
+            float base = clamp((0.68 - d) * 4.2, 0.04, 0.82);
+            col = vec3(clamp(base + edge, 0.04, 1.0), base * 0.35 + edge * 0.55, base * 0.20 + edge * 0.25);
         } else {
-            col = vec3(0.0);
+            col = vec3(0.02, 0.02, 0.04);
+        }
+        if (abs(fract(q.x) - 0.5) > 0.496 || abs(fract(q.y) - 0.5) > 0.496) {
+            col = vec3(0.45, 0.48, 0.55);
         }
     } else if (mode == 8u) {
         float d = texture(u_dpsm, uv).r;
@@ -77,8 +84,8 @@ void main() {
         vec4 o = textureLod(u_ocean_disp, vec3(fract(q), layer), 0.0);
         col = clamp(vec3(o.x * 2.0 + 0.5, o.y * 2.5 + 0.5, o.w), vec3(0.0), vec3(1.0));
     } else if (mode == 13u) {
-        vec4 f = texture(u_froxel, vec3(uv, 0.45));
-        col = clamp(f.rgb * 8.0 + vec3(1.0 - f.a) * 0.35, vec3(0.0), vec3(1.0));
+        vec4 f = texture(u_froxel, vec3(uv, 0.88));
+        col = clamp(f.rgb * 14.0 + vec3(1.0 - f.a) * 1.8, vec3(0.0), vec3(1.0));
     } else if (mode == 14u) {
         col = clamp(texture(u_bloom, uv).rgb * 2.5, vec3(0.0), vec3(1.0));
     }

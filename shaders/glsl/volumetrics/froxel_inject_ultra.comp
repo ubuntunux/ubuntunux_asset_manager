@@ -31,6 +31,8 @@ layout(set = 0, binding = 2) uniform FroxelCameraUbo {
     mat4 view_cam_rel;
     mat4 inv_view_proj_cam_rel;
     mat4 view_proj_cam_rel;
+    mat4 prev_view_proj_cam_rel;
+    vec4 cam_delta_pad;
 } u_cam;
 
 layout(set = 0, binding = 3) uniform ShadowUniform {
@@ -137,7 +139,22 @@ void main() {
     }
 
     vec4 cur = vec4(scatter * density, density);
-    vec4 hist = texture(u_froxel_history, uvw);
+    vec3 prev_pos_cr = pos_cr + u_cam.cam_delta_pad.xyz;
+    vec4 prev_clip = u_cam.prev_view_proj_cam_rel * vec4(prev_pos_cr, 1.0);
     float alpha = clamp(pc.moon_dir_temporal.w, 0.0, 0.95);
+    vec4 hist = cur;
+    if (prev_clip.w > 1e-4 && alpha > 0.0) {
+        vec2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5 + 0.5;
+        float prev_dist = length(prev_pos_cr);
+        float prev_zn = log(max(prev_dist, FROXEL_NEAR_M) / FROXEL_NEAR_M) / log(far_m / FROXEL_NEAR_M);
+        vec3 prev_uvw = vec3(prev_uv, prev_zn);
+        if (all(greaterThanEqual(prev_uvw, vec3(0.005))) && all(lessThanEqual(prev_uvw, vec3(0.995)))) {
+            hist = texture(u_froxel_history, prev_uvw);
+        } else {
+            alpha = 0.0;
+        }
+    } else {
+        alpha = 0.0;
+    }
     imageStore(u_froxel_raw, gid, mix(cur, hist, alpha));
 }

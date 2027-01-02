@@ -374,16 +374,31 @@ float eval_dpsm_shadow(uint light_idx, vec3 pos_cr, vec3 light_pos, float rad, v
 
 float contact_shadow_raymarch(vec3 pos_cr, vec3 sun_dir) {
     if (u_shd.shadow_flags.w == 0u || u_lit.enable_contact_shadow == 0u) return 1.0;
-    float max_d = max(u_lit.gi_flags.w, 0.4);
+    float max_d = clamp(u_lit.gi_flags.w, 0.25, 0.75);
+    float view_d = length(pos_cr);
+    if (view_d > 38.0) return 1.0;
+    // Distance-adaptive world-space thickness (0.20m..0.42m) prevents foreground characters
+    // from projecting shadow curtains onto distant background hills in Reversed-Z.
+    float min_bias = 0.025 + view_d * 0.0025;
+    float max_thick = clamp(0.18 + view_d * 0.012, 0.20, 0.42);
     for (int i = 1; i <= 8; ++i) {
         float t = (float(i) / 8.0) * max_d;
-        vec4 clip = u_lit.view_proj_cam_rel * vec4(pos_cr + sun_dir * t, 1.0);
+        vec3 sample_cr = pos_cr + sun_dir * t;
+        vec4 clip = u_lit.view_proj_cam_rel * vec4(sample_cr, 1.0);
         if (clip.w <= 1e-4) break;
         vec3 ndc = clip.xyz / clip.w;
         vec2 suv = ndc.xy * 0.5 + 0.5;
-        if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) break;
-        float diff = texture(u_depth, suv).r - ndc.z;
-        if (diff > 0.0006 && diff < 0.025) return 0.35;
+        if (suv.x < 0.002 || suv.x > 0.998 || suv.y < 0.002 || suv.y > 0.998) break;
+        float scene_d = texture(u_depth, suv).r;
+        if (scene_d <= 1e-5 || scene_d <= ndc.z) continue;
+        vec3 hit_cr = reconstruct_cam_rel(suv, scene_d);
+        float ray_dist = length(sample_cr);
+        float hit_dist = length(hit_cr);
+        float delta_m = ray_dist - hit_dist;
+        if (delta_m > min_bias && delta_m < max_thick) {
+            float fade = 1.0 - smoothstep(max_thick * 0.55, max_thick, delta_m);
+            return mix(1.0, 0.35, fade);
+        }
     }
     return 1.0;
 }
@@ -618,11 +633,18 @@ void main() {
         env_diff = mix(env_diff, sat_diff * mix(vec3(1.0), z_hue, 0.42), shadow_mask * 0.65);
     }
 
-    // Temporal SSR & 1-bounce SSGI (Fresnel-weighted mirror reflections on wet puddles).
+    // Temporal SSR & 1-bounce SSGI (Fresnel/BRDF-weighted on both dry glossy metals and wet puddles).
     vec3 ssr_col = ssr.rgb / max(ssr.a, 0.001);
-    float ssr_w = clamp(ssr.a * u_lit.gi_flags.y, 0.0, 1.0);
-    vec3 ssr_puddle = mix(env_spec, ssr_col * (f_ibl * brdf.x + brdf.y) * ms_ibl * 1.55 * spec_ao, ssr_w);
-    env_spec = mix(mix(env_spec, ssr.rgb, ssr_w), ssr_puddle, puddle);
+    vec3 spec_brdf = (f_ibl * brdf.x + brdf.y) * ms_ibl * IBL_SPEC_SCALE * spec_ao;
+    float dry_rough_fade = 1.0 - smoothstep(0.18, 0.42, roughness);
+    float ssr_w_dry = clamp(ssr.a * u_lit.gi_flags.y * dry_rough_fade, 0.0, 1.0);
+    if (sid == SHADING_FOLIAGE || sid == SHADING_SUBSURFACE_FACE || auto_matte_foliage) {
+        ssr_w_dry = 0.0;
+    }
+    float ssr_w_puddle = clamp(ssr.a * u_lit.gi_flags.y, 0.0, 1.0);
+    vec3 ssr_dry = mix(env_spec, ssr_col * spec_brdf, ssr_w_dry);
+    vec3 ssr_puddle = mix(env_spec, ssr_col * (f_ibl * brdf.x + brdf.y) * ms_ibl * 1.55 * spec_ao, ssr_w_puddle);
+    env_spec = mix(ssr_dry, ssr_puddle, puddle);
     vec3 bounce = ssgi.rgb * albedo * clamp(u_lit.gi_flags.z, 0.0, 1.0) * 1.35 * ao_mb;
 
     float ibl_eclipse = mix(1.0, 0.18, clamp(u_up.ground_bounce_sky.w, 0.0, 1.0));

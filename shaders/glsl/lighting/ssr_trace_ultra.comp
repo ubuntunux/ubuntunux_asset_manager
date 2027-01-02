@@ -112,6 +112,10 @@ void main() {
     float rough_cutoff = max(pc.params.z, 0.05);
     vec4 n_samp = texelFetch(u_normal, px, 0);
     uint sid = uint(round(clamp(n_samp.a * 255.0, 0.0, 4.0)));
+    if (sid == SHADING_FOLIAGE || sid == SHADING_SUBSURFACE_FACE || sid == SHADING_UNLIT) {
+        imageStore(u_ssr_out, px, vec4(0.0));
+        return;
+    }
     float wetness = clamp(u_up.weather_params.x, 0.0, 1.0);
     float rain_int = clamp(u_up.weather_params.y, 0.0, 1.0);
 

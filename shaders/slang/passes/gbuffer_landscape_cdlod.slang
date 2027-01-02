@@ -36,9 +36,31 @@ static const float STOCHASTIC_INDEX_RANGE = 8.0;
 static const float STOCHASTIC_HEIGHT_BIAS = 1.5;
 
 float hash21(float2 p) {
-    p = frac(p * float2(127.1, 311.7));
-    p += dot(p, p + 34.23);
-    return frac(p.x * p.y);
+    int2 ip = int2(floor(p));
+    uint h = uint(ip.x) * 374761393u + uint(ip.y) * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return float((h ^ (h >> 16u)) & 0x00FFFFFFu) / 16777215.0;
+}
+
+float hash21_i(int2 ip) {
+    uint h = uint(ip.x) * 374761393u + uint(ip.y) * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return float((h ^ (h >> 16u)) & 0x00FFFFFFu) / 16777215.0;
+}
+
+float2 value_noise_grad_2d(float2 p) {
+    int2 i = int2(floor(p));
+    float2 f = p - float2(i);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float2 du = 6.0 * f * (1.0 - f);
+    float a = hash21_i(i);
+    float b = hash21_i(i + int2(1, 0));
+    float c = hash21_i(i + int2(0, 1));
+    float d = hash21_i(i + int2(1, 1));
+    float k0 = b - a;
+    float k1 = c - a;
+    float k2 = a - b - c + d;
+    return du * float2(k0 + k2 * u.y, k1 + k2 * u.x);
 }
 
 float2 hash22_offset(float cell_idx, float seed) {
@@ -199,13 +221,11 @@ GBufferOutput fs_main(VertexOutput input) {
     float macro_rough = lerp(0.74, 0.88, macro_mid);
     float3 albedo = col * macro_tint * mat.base_color_factor.rgb;
 
-    // Subtle procedural micro-bump normal from multi-octave grain & albedo luminance.
+    // Analytic C1 smoothstep gradient micro-bump (zero grid-edge impulses across integer cells).
     float luma = dot(albedo, float3(0.299, 0.587, 0.114));
-    float g0 = value_noise_2d(wp.xz * 2.4);
-    float gx = value_noise_2d(wp.xz * 2.4 + float2(0.08, 0.0)) - g0;
-    float gz = value_noise_2d(wp.xz * 2.4 + float2(0.0, 0.08)) - g0;
+    float2 ng = value_noise_grad_2d(wp.xz * 2.4) * 0.08;
     float bump_s = lerp(0.55, 0.25, cliff_w);
-    float3 n_bump = normalize(n_geom + float3(-gx, 0.0, -gz) * bump_s + float3(clamp(ddx(luma), -0.15, 0.15), 0.0, clamp(ddy(luma), -0.15, 0.15)) * -0.45);
+    float3 n_bump = normalize(n_geom + float3(-ng.x, 0.0, -ng.y) * bump_s + float3(clamp(ddx(luma), -0.15, 0.15), 0.0, clamp(ddy(luma), -0.15, 0.15)) * -0.30);
 
     float2 vel = compute_ndc_velocity(input.cur_clip, input.prev_clip);
     return pack_gbuffer(albedo, 0.0, lerp(macro_rough, 0.68, cliff_w), mat.pbr_shading.y, n_geom, n_bump, SHADING_DEFAULT_LIT, vel);
