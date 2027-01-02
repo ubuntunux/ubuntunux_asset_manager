@@ -7,19 +7,18 @@ Subcommands:
                  compilation (no .hi/.o leaks).
   build          Compile & link spec_headers/*.hs into a native binary via `ghc --make`
                  (no .hi/.o leaks unless --out is specified).
-  run            Evaluate Outline.specExamples or a 1-line pure Haskell expression
+  run            Execute Main.main :: IO () or evaluate a 1-line pure Haskell expression
                  with [EVAL] / [LEAF] output.
   outline        Display full hierarchical spec ([EXPANDED]/[LEAF: "..."]) trees
                  and actual source call stacks without summarization.
   summary        Display compact hierarchical directory/module overview (`fns:` summary).
   diff           Parse git diff + untracked spec_headers/*.hs into structured Intent Delta
-                 (TYPE_*, FN_DRILLED_DOWN, FN_COLLAPSED, FN_MODIFIED, affected @target).
-  check-anchors  Check `-- @anchor: <path> :: sym1, sym2` drift against source files.
-  resolve        Zoom-preserving Code -> Spec drift sync (prune orphans, sync @anchor,
-                 add new modules, refresh Outline.hs & OUTLINE_VERBOSE.txt).
-  extract        Bootstrap SpecPrelude.hs, <= 190 LOC <Module>Spec.hs, and Outline.hs
-                 directly from Rust (.rs) or Haskell (.hs) sources even when empty
-                 (--verbose also writes OUTLINE_VERBOSE.txt with full call stacks).
+                 (TYPE_*, FN_DRILLED_DOWN, FN_COLLAPSED, FN_MODIFIED, affected targets).
+  check-anchors  Verify SpecDerivation deliverables (TargetFile/AssetFile/MustExport/JsonSchema).
+  resolve        Zoom-preserving Code -> Spec drift sync (prune orphans, protect Declarative
+                 specs, add new modules, refresh auto-managed Main.hs & OUTLINE_VERBOSE.txt).
+  extract        Preserve/copy SpecPrelude.hs (bootstrapping only if absent), generate
+                 hierarchical specs and Main.hs from Rust (.rs) or Haskell (.hs) sources.
   --self-test    Run synthetic end-to-end self-tests in a temporary directory.
 
 All CLI subcommand output (stdout + stderr) is automatically teed to
@@ -29,7 +28,6 @@ All CLI subcommand output (stdout + stderr) is automatically teed to
 from __future__ import annotations
 
 import argparse
-import configparser
 from dataclasses import asdict, dataclass, field
 import difflib
 import fnmatch
@@ -45,12 +43,18 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_ROOT = pathlib.Path.cwd()
 DEFAULT_SPEC_DIR = "spec_headers"
-CONFIG_FILENAME = "spec_headers.ini"
 MAX_SPEC_LOC = 200
 PRELUDE_NAME = "SpecPrelude.hs"
-ENTRY_MODULE_NAME = "Outline"
+ENTRY_MODULE_NAME = "Main"
 ENTRY_FN_NAME = "main"
 NON_OUTLINE_FNS = {"specExamples"}
+
+
+def _safe_rel(root: pathlib.Path, path: pathlib.Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.as_posix()
 
 
 @dataclass
@@ -61,6 +65,7 @@ class SpecConfig:
     strip_dirs: List[str] = field(default_factory=lambda: ["crates", "packages", "src"])
     exclude: List[str] = field(default_factory=list)
     max_loc: int = 0
+    entry_module: str = ""  # Empty = read SpecPrelude.specProjectConfig.entryModule or default "Main".
 
 
 def _split_csv(raw: str) -> List[str]:
@@ -78,6 +83,40 @@ PRELUDE_LIST_FIELD_RE = {
     "exclude": re.compile(r"\bexclude\s*=\s*\[(.*?)\]", re.DOTALL),
 }
 PRELUDE_MAX_LOC_RE = re.compile(r"\bmaxLoc\s*=\s*(\d+)\b")
+PRELUDE_ENTRY_MODULE_RE = re.compile(r'\bentryModule\s*=\s*"([^"]+)"')
+PRELUDE_EXPORT_HDR_RE = re.compile(
+    r"\bmodule\s+SpecPrelude\s*\((.*?)\)\s*where\b",
+    re.DOTALL,
+)
+
+
+def _load_prelude_exports(prelude_path: pathlib.Path) -> Set[str]:
+    if not prelude_path.is_file():
+        return set()
+    raw = prelude_path.read_text(encoding="utf-8")
+    code = strip_hs_comments_and_strings(raw, strip_strings=True)
+    m = PRELUDE_EXPORT_HDR_RE.search(code)
+    if not m:
+        return set()
+    return set(re.findall(r"\b[a-z_][A-Za-z0-9_']*\b", m.group(1)))
+
+
+def _resolve_entry_module(
+    spec_dir: pathlib.Path,
+    cfg: Optional[SpecConfig] = None,
+) -> str:
+    if cfg is not None and cfg.entry_module:
+        return cfg.entry_module
+    prelude_path = spec_dir / PRELUDE_NAME
+    if prelude_path.is_file():
+        raw = prelude_path.read_text(encoding="utf-8")
+        code = strip_hs_comments_and_strings(raw, strip_strings=False)
+        mc = PRELUDE_CONFIG_RE.search(code)
+        if mc:
+            me = PRELUDE_ENTRY_MODULE_RE.search(mc.group(1))
+            if me and me.group(1).strip():
+                return me.group(1).strip()
+    return ENTRY_MODULE_NAME
 
 
 def _apply_prelude_spec_config(prelude_path: pathlib.Path, cfg: SpecConfig) -> None:
@@ -100,39 +139,16 @@ def _apply_prelude_spec_config(prelude_path: pathlib.Path, cfg: SpecConfig) -> N
     mm = PRELUDE_MAX_LOC_RE.search(body)
     if mm:
         cfg.max_loc = max(0, int(mm.group(1)))
+    me = PRELUDE_ENTRY_MODULE_RE.search(body)
+    if me and me.group(1).strip():
+        cfg.entry_module = me.group(1).strip()
 
 
 def load_spec_config(root: pathlib.Path, spec_dir_override: Optional[str] = None) -> SpecConfig:
     cfg = SpecConfig()
-    ini_path = root / CONFIG_FILENAME
-    parser: Optional[configparser.ConfigParser] = None
-    if ini_path.is_file():
-        parser = configparser.ConfigParser()
-        parser.read(ini_path, encoding="utf-8")
-        if parser.has_section("spec"):
-            ini_spec_dir = parser["spec"].get("spec_dir", "").strip()
-            if ini_spec_dir:
-                cfg.spec_dir = ini_spec_dir
     if spec_dir_override:
         cfg.spec_dir = spec_dir_override
-    # Precedence: built-in defaults -> SpecPrelude.hs `specProjectConfig` -> optional legacy spec_headers.ini -> --spec-dir.
     _apply_prelude_spec_config(root / cfg.spec_dir / PRELUDE_NAME, cfg)
-    if parser is not None and parser.has_section("spec"):
-        sec = parser["spec"]
-        if "spec_dir" in sec and sec["spec_dir"].strip():
-            cfg.spec_dir = sec["spec_dir"].strip()
-        if "roots" in sec:
-            cfg.roots = _split_csv(sec["roots"])
-        if "extensions" in sec:
-            cfg.extensions = [
-                e if e.startswith(".") else f".{e}" for e in _split_csv(sec["extensions"])
-            ]
-        if "strip_dirs" in sec:
-            cfg.strip_dirs = _split_csv(sec["strip_dirs"])
-        if "exclude" in sec:
-            cfg.exclude = _split_csv(sec["exclude"])
-        if "max_loc" in sec and sec["max_loc"].strip():
-            cfg.max_loc = max(0, int(sec["max_loc"].strip()))
     if spec_dir_override:
         cfg.spec_dir = spec_dir_override
     return cfg
@@ -155,10 +171,6 @@ ERROR_TODO_RE = re.compile(
 )
 EMPTY_LEAF_RE = re.compile(r'\bleaf(?:On)?\b[^"\n]*?"\s*"')
 OPTIONS_GHC_RE = re.compile(r"\{-#\s*OPTIONS_GHC\b(.*?)#-\}", re.DOTALL | re.IGNORECASE)
-
-META_DOMAIN_RE = re.compile(r"^--\s*@spec-domain:\s*(.+?)\s*$")
-META_TARGET_RE = re.compile(r"^--\s*@target:\s*(.+?)\s*$")
-META_ANCHOR_RE = re.compile(r"^--\s*@anchor:\s*(.+?)\s*::\s*(.+?)\s*$")
 
 DELIV_TARGET_RE = re.compile(r'\bTargetFile\s+"((?:\\.|[^"\\])*)"')
 DELIV_ASSET_RE = re.compile(r'\bAssetFile\s+"((?:\\.|[^"\\])*)"')
@@ -226,12 +238,6 @@ HS_KEYWORDS = {
 
 
 @dataclass
-class AnchorSpec:
-    path: str
-    symbols: List[str]
-
-
-@dataclass
 class DeclSpec:
     name: str
     kind: str  # "type" or "fn"
@@ -250,7 +256,6 @@ class SpecModule:
     domain: str
     loc: int
     targets: List[str]
-    anchors: List[AnchorSpec]
     types: Dict[str, DeclSpec]
     functions: Dict[str, DeclSpec]
     decl_order: List[Tuple[str, str]]  # (kind, name)
@@ -467,24 +472,10 @@ def parse_spec_text(rel_path: str, text: str) -> SpecModule:
     lines = text.splitlines()
     domain = ""
     targets: List[str] = []
-    anchors: List[AnchorSpec] = []
     module_name = pathlib.Path(rel_path).stem
     imports: List[str] = []
 
     for line in lines:
-        dm = META_DOMAIN_RE.match(line)
-        if dm:
-            domain = dm.group(1).strip()
-            continue
-        tm = META_TARGET_RE.match(line)
-        if tm:
-            targets.append(tm.group(1).strip())
-            continue
-        am = META_ANCHOR_RE.match(line)
-        if am:
-            syms = [s.strip() for s in am.group(2).split(",") if s.strip()]
-            anchors.append(AnchorSpec(path=am.group(1).strip(), symbols=syms))
-            continue
         mm = MODULE_RE.match(line)
         if mm:
             module_name = mm.group(1)
@@ -581,7 +572,6 @@ def parse_spec_text(rel_path: str, text: str) -> SpecModule:
         domain=domain,
         loc=len(lines),
         targets=targets,
-        anchors=anchors,
         types=types,
         functions=functions,
         decl_order=decl_order,
@@ -628,16 +618,21 @@ def populate_call_graph(modules: Sequence[SpecModule]) -> None:
 def load_spec_modules(root: pathlib.Path, spec_dir: pathlib.Path) -> List[SpecModule]:
     files = sorted(spec_dir.rglob("*.hs"))
     mods = [
-        parse_spec_text(str(fp.relative_to(root)), fp.read_text(encoding="utf-8"))
+        parse_spec_text(_safe_rel(root, fp), fp.read_text(encoding="utf-8"))
         for fp in files
     ]
     populate_call_graph(mods)
     return mods
 
 
-def audit_spec_file(root: pathlib.Path, fp: pathlib.Path, max_loc: int = 0) -> List[str]:
+def audit_spec_file(
+    root: pathlib.Path,
+    fp: pathlib.Path,
+    max_loc: int = 0,
+    entry_module: Optional[str] = None,
+) -> List[str]:
     _ = max_loc
-    rel = str(fp.relative_to(root)).replace("\\", "/")
+    rel = _safe_rel(root, fp)
     text = fp.read_text(encoding="utf-8")
     hits: List[str] = []
     is_prelude = fp.name == PRELUDE_NAME
@@ -669,9 +664,10 @@ def audit_spec_file(root: pathlib.Path, fp: pathlib.Path, max_loc: int = 0) -> L
 
     mod = parse_spec_text(rel, text)
     if not is_prelude:
-        if mod.module_name == ENTRY_MODULE_NAME and ENTRY_FN_NAME not in mod.functions:
+        eff_entry = entry_module or _resolve_entry_module(fp.parent)
+        if mod.module_name == eff_entry and ENTRY_FN_NAME not in mod.functions:
             hits.append(
-                f"{rel}:1: `{ENTRY_MODULE_NAME}` must declare a `{ENTRY_FN_NAME}` entry function"
+                f"{rel}:1: `{eff_entry}` must declare a `{ENTRY_FN_NAME}` entry function"
             )
 
     return hits
@@ -698,7 +694,7 @@ def run_ghc_check(root: pathlib.Path, spec_dir: pathlib.Path, files: Sequence[pa
             detail = (proc.stderr or proc.stdout).strip()
             hits.append(f"ghc -fno-code failed (exit={proc.returncode}):\n{detail}")
     leaked = sorted(
-        str(p.relative_to(root))
+        _safe_rel(root, p)
         for ext in ("*.hi", "*.o")
         for p in spec_dir.rglob(ext)
     )
@@ -709,7 +705,7 @@ def run_ghc_check(root: pathlib.Path, spec_dir: pathlib.Path, files: Sequence[pa
 
 def _find_leaked_artifacts(root: pathlib.Path, spec_dir: pathlib.Path) -> List[str]:
     return sorted(
-        str(p.relative_to(root))
+        _safe_rel(root, p)
         for ext in ("*.hi", "*.o")
         for p in spec_dir.rglob(ext)
     )
@@ -810,15 +806,14 @@ EXTRACT_PRELUDE_SRC = """{-# LANGUAGE AllowAmbiguousTypes #-}
 --    `-fdefer-type-errors`, `-fdefer-typed-holes`, `error "TODO..."`, and
 --    unexecuted empty `leaf ""`.
 -- 3. `nix-unidirectional-mapping`: Default mapping follows `specProjectConfig`
---    in `SpecPrelude.hs` (optional legacy fallback: `spec_headers.ini`);
---    explicit/multi-file mappings use `TargetFile` in `SpecDerivation`.
+--    in `SpecPrelude.hs`; explicit/multi-file mappings use `TargetFile` in `SpecDerivation`.
 -- 4. `resolve-sync-boundary`: `Declarative` specs (`mkSpec`/`Declarative`) are
 --    authoritative (`Spec <= Realized`) and never pruned or mutated by
 --    `spec_tool resolve`. Only `AutoInventory` functions (`fn :: String -> String`
 --    with `leafOn ctx "<sym>: ..."`) are auto-synced by `resolve`.
--- 5. `entry-point-and-standalone-run`: `Outline.hs` declares `main :: IO ()`
---    invoking `verifySpecs`, runnable standalone via
---    `ghc -e Outline.main -ispec_headers spec_headers/Outline.hs` or `spec_tool run`.
+-- 5. `entry-point-and-standalone-run`: `Main.hs` (configured via `entryModule`)
+--    declares `main :: IO ()` invoking `verifySpecs`, runnable standalone via
+--    `runghc -ispec_headers spec_headers/Main.hs` or `spec_tool run`.
 module SpecPrelude
   ( module BasePrelude
   , undefined
@@ -999,7 +994,7 @@ produces :: Deliverable -> a -> a
 produces _ x = x
 
 -- ---------------------------------------------------------------------------
--- 3. Native Standalone Verifier (`ghc -e Outline.main`)
+-- 3. Native Standalone Verifier (`runghc -ispec_headers spec_headers/Main.hs`)
 -- ---------------------------------------------------------------------------
 
 readUtf8File :: FilePath -> IO (Either IOError String)
@@ -1162,9 +1157,10 @@ verifySpecs derivations examples = do
 -- 4. Project Scan Config & Explicit Boundary Contract for `spec_tool.py`
 -- ---------------------------------------------------------------------------
 
--- | GHC-checked project scan settings (replaces legacy `spec_headers.ini`).
+-- | GHC-checked project scan settings.
 data SpecProjectConfig = SpecProjectConfig
-  { roots :: [String]
+  { entryModule :: String
+  , roots :: [String]
   , extensions :: [String]
   , stripDirs :: [String]
   , exclude :: [String]
@@ -1175,7 +1171,8 @@ data SpecProjectConfig = SpecProjectConfig
 specProjectConfig :: SpecProjectConfig
 specProjectConfig =
   SpecProjectConfig
-    { roots = ["crates/*/src", "packages/*/src", "src"]
+    { entryModule = "Main"
+    , roots = ["crates/*/src", "packages/*/src", "src"]
     , extensions = [".rs", ".hs"]
     , stripDirs = ["crates", "packages", "src"]
     , exclude = []
@@ -1203,15 +1200,15 @@ specToolContract =
   , ToolRule
       "nix-unidirectional-mapping"
       "SpecDerivation / specProjectConfig"
-      "Default mapping follows specProjectConfig in SpecPrelude.hs (optional legacy fallback: spec_headers.ini); explicit or multi-file mappings use TargetFile. Production source code must never carry @spec reverse pointers."
+      "Default mapping follows specProjectConfig in SpecPrelude.hs; explicit or multi-file mappings use TargetFile. Production source code must never carry @spec reverse pointers."
   , ToolRule
       "resolve-sync-boundary"
       "spec_tool resolve"
       "Declarative specs (mkSpec/Declarative) are authoritative (Spec <= Realized) and never pruned or mutated by resolve. Only AutoInventory fn :: String -> String leafOn stubs are auto-synced."
   , ToolRule
       "entry-point-and-standalone-run"
-      "Outline.main"
-      "Outline.hs declares main :: IO () invoking verifySpecs, runnable standalone via `ghc -e Outline.main -ispec_headers spec_headers/Outline.hs` or `spec_tool run`."
+      "Main.main"
+      "Main.hs (configured via entryModule in specProjectConfig) declares main :: IO () invoking verifySpecs, runnable standalone via `runghc -ispec_headers spec_headers/Main.hs` or `spec_tool run`."
   ]
 """
 
@@ -1429,9 +1426,13 @@ def _ext_unique_module(base: str, used: Set[str]) -> str:
     return cand
 
 
-def _ext_safe_fn_name(cand: str, used: Set[str]) -> str:
+def _ext_safe_fn_name(
+    cand: str,
+    used: Set[str],
+    extra_reserved: Optional[Set[str]] = None,
+) -> str:
     base = cand if cand and (cand[0].islower() or cand[0] == "_") else f"fn_{cand or 'item'}"
-    if base in EXTRACT_HS_PRELUDE:
+    if base in EXTRACT_HS_PRELUDE or (extra_reserved and base in extra_reserved):
         base = f"{base}'"
     name = base
     idx = 2
@@ -1482,6 +1483,7 @@ def _ext_parse_rs(
     fp: pathlib.Path,
     used_mods: Set[str],
     strip_dirs: Optional[Sequence[str]] = None,
+    extra_reserved: Optional[Set[str]] = None,
 ) -> _ExtModule:
     rel = fp.relative_to(root).as_posix()
     raw_text = fp.read_text(encoding="utf-8", errors="ignore")
@@ -1558,7 +1560,7 @@ def _ext_parse_rs(
     fns: List[_ExtFn] = []
     seen_hs_fns: Set[str] = set()
     for src_name, sig in raw_fns:
-        hs_name = _ext_safe_fn_name(_ext_camel(src_name), seen_hs_fns)
+        hs_name = _ext_safe_fn_name(_ext_camel(src_name), seen_hs_fns, extra_reserved=extra_reserved)
         fns.append(_ExtFn(src_name=src_name, hs_name=hs_name, summary=f"{src_name}: {sig or src_name}"))
     anchors = [s for s in [t.name for t in types] + [f.src_name for f in fns] if re.search(rf"\b{re.escape(s)}\b", raw_text)]
     anchors = list(dict.fromkeys(anchors))[:12]
@@ -1570,6 +1572,7 @@ def _ext_parse_hs(
     fp: pathlib.Path,
     used_mods: Set[str],
     strip_dirs: Optional[Sequence[str]] = None,
+    extra_reserved: Optional[Set[str]] = None,
 ) -> _ExtModule:
     rel = fp.relative_to(root).as_posix()
     raw_text = fp.read_text(encoding="utf-8", errors="ignore")
@@ -1643,7 +1646,7 @@ def _ext_parse_hs(
     fns: List[_ExtFn] = []
     seen_hs_fns: Set[str] = set()
     for src_name, sig in raw_fns:
-        hs_name = _ext_safe_fn_name(src_name, seen_hs_fns)
+        hs_name = _ext_safe_fn_name(src_name, seen_hs_fns, extra_reserved=extra_reserved)
         fns.append(_ExtFn(src_name=src_name, hs_name=hs_name, summary=sig))
     anchors = [s for s in [t.name for t in types] + [f.src_name for f in fns] if re.search(rf"\b{re.escape(s)}\b", raw_text)]
     anchors = list(dict.fromkeys(anchors))[:12]
@@ -1723,36 +1726,43 @@ def _ext_render_module(mod: _ExtModule, is_rust: bool, max_loc: int = 0) -> str:
             return src
 
 
-def _ext_render_outline(mods: Sequence[_ExtModule], default_target: str = "") -> str:
-    _ = (mods, default_target)
+def _ext_render_outline(
+    mods: Sequence[_ExtModule],
+    entry_module: str = ENTRY_MODULE_NAME,
+) -> str:
+    _ = mods
     lines = [
         "{-# LANGUAGE DuplicateRecordFields #-}",
         "{-# LANGUAGE GHC2021 #-}",
         "{-# LANGUAGE NoFieldSelectors #-}",
         "{-# LANGUAGE OverloadedRecordDot #-}",
         "",
-        "module Outline",
-        "  ( OutlineState (..)",
-        "  , main",
+        f"module {entry_module}",
+        "  ( SpecState (..)",
+        "  , outlineMain",
         "  , specExamples",
+        "  , main",
         "  )",
         "where",
         "",
-        "import SpecPrelude (leafOn)",
+        "import SpecPrelude",
         "",
-        "data OutlineState = OutlineState",
+        "data SpecState = SpecState",
         "  { activeStage :: String",
         "  }",
         "  deriving (Eq, Show)",
         "",
-        "main :: OutlineState -> OutlineState",
-        'main st = leafOn st "Top-level architecture outline"',
+        "outlineMain :: SpecState -> SpecState",
+        'outlineMain st = leafOn st "Top-level architecture outline"',
         "",
         "specExamples :: [(String, String)]",
         "specExamples =",
-        '  [ ("outline:init", (OutlineState "ready").activeStage)',
-        '  , ("entry:main(leaf)", (main (OutlineState "init")).activeStage)',
+        '  [ ("outline:init", (SpecState "ready").activeStage)',
+        '  , ("entry:main(leaf)", (outlineMain (SpecState "init")).activeStage)',
         "  ]",
+        "",
+        "main :: IO ()",
+        "main = verifySpecs [] specExamples",
         "",
     ]
     return "\n".join(lines)
@@ -2310,70 +2320,6 @@ def _cg_render_file_tree(
     return lines
 
 
-def _resolve_sync_anchors_in_text(
-    root: pathlib.Path,
-    text: str,
-    allow_backfill: bool,
-) -> Tuple[str, bool, List[str]]:
-    lines = text.splitlines()
-    had_trailing_nl = text.endswith("\n")
-    target_paths: List[str] = []
-    for ln in lines:
-        mt = META_TARGET_RE.match(ln)
-        if mt:
-            target_paths.append(mt.group(1).strip())
-    has_live_target = any((root / p).is_file() for p in target_paths)
-
-    out_lines: List[str] = []
-    notes: List[str] = []
-    changed = False
-    for ln in lines:
-        mt = META_TARGET_RE.match(ln)
-        if mt and has_live_target:
-            tpath = mt.group(1).strip()
-            if not (root / tpath).is_file():
-                changed = True
-                notes.append(f"removed dead @target {tpath}")
-                continue
-        ma = META_ANCHOR_RE.match(ln)
-        if ma:
-            apath = ma.group(1).strip()
-            raw_syms = [s.strip() for s in ma.group(2).split(",") if s.strip()]
-            tgt = root / apath
-            if not tgt.is_file():
-                changed = True
-                notes.append(f"removed dead @anchor file {apath}")
-                continue
-            body = tgt.read_text(encoding="utf-8", errors="ignore")
-            kept = [s for s in raw_syms if re.search(rf"\b{re.escape(s)}\b", body)]
-            dropped = [s for s in raw_syms if s not in kept]
-            final = list(kept)
-            if tgt.suffix in (".rs", ".hs") and ((not kept and dropped) or allow_backfill):
-                parsed = (
-                    _ext_parse_rs(root, tgt, set()) if tgt.suffix == ".rs" else _ext_parse_hs(root, tgt, set())
-                )
-                for cand in parsed.anchors:
-                    if cand not in final:
-                        final.append(cand)
-                    if len(final) >= 12:
-                        break
-            if final != raw_syms:
-                changed = True
-                if not final:
-                    notes.append(f"removed empty @anchor for {apath}")
-                    continue
-                if dropped:
-                    notes.append(f"pruned {', '.join(dropped)} in {apath}")
-                added = [s for s in final if s not in raw_syms]
-                if added:
-                    notes.append(f"added {', '.join(added)} in {apath}")
-                out_lines.append(f"-- @anchor: {apath} :: {', '.join(final)}")
-                continue
-        out_lines.append(ln)
-    new_text = "\n".join(out_lines) + ("\n" if had_trailing_nl else "")
-    return new_text, changed, notes
-
-
 def _build_source_spec_map(
     root: pathlib.Path,
     cfg: Optional[SpecConfig] = None,
@@ -2382,14 +2328,15 @@ def _build_source_spec_map(
     eff_cfg = cfg if cfg is not None else load_spec_config(root)
     spec_dir = root / eff_cfg.spec_dir
     sources = _ext_discover_sources(root, scope=scope, explicit_files=(), cfg=eff_cfg)
-    used_mods: Set[str] = {"SpecPrelude", ENTRY_MODULE_NAME}
+    entry_mod = _resolve_entry_module(spec_dir, cfg=eff_cfg)
+    used_mods: Set[str] = {"SpecPrelude", entry_mod}
     mod_to_src: Dict[str, pathlib.Path] = {}
     spec_rel_to_src_rel: Dict[str, str] = {}
     for fp in sources:
         rel = fp.relative_to(root).as_posix()
         hs_module, _ = _ext_hierarchical_module(rel, used_mods, strip_dirs=eff_cfg.strip_dirs)
         mod_to_src[hs_module] = fp
-        spec_rel = (spec_dir / _module_to_rel_path(hs_module)).relative_to(root).as_posix()
+        spec_rel = _safe_rel(root, spec_dir / _module_to_rel_path(hs_module))
         spec_rel_to_src_rel[spec_rel] = rel
     return mod_to_src, spec_rel_to_src_rel
 
@@ -2405,30 +2352,19 @@ def _resolve_is_pure_auto_spec(
     for fn in m.functions.values():
         if _resolve_is_auto_leaf_stub(fn, is_rust):
             continue
-        if (
-            fn.status == "LEAF"
-            and fn.signature == f"{fn.name} :: String -> String"
-            and fn.name.startswith("step")
-            and fn.leaf_intent.startswith("Reverse-extracted outline for ")
-        ):
-            continue
         return False
     return True
 
 
 def _resolve_is_auto_outline(outline_mod: Optional[SpecModule], outline_text: str) -> bool:
+    _ = outline_text
     if outline_mod is None:
         return True
     fn_names = set(outline_mod.functions.keys())
-    if not fn_names.issubset({"main", "specExamples"}):
+    if not fn_names.issubset({"main", "outlineMain", "specExamples"}):
         return False
     main_fn = outline_mod.functions.get("main")
-    if main_fn is None:
-        return False
-    is_auto_main = main_fn.status == "LEAF" or (
-        "-- | Auto-extracted top-level Super Header outline." in outline_text
-    )
-    if not is_auto_main:
+    if main_fn is None or "verifySpecs [] specExamples" not in main_fn.raw_text:
         return False
     ex_fn = outline_mod.functions.get("specExamples")
     if ex_fn is not None:
@@ -2444,13 +2380,14 @@ def _resolve_sync_pure_auto(
     orig_text: str,
     primary_tgt: str,
     cfg: SpecConfig,
+    extra_reserved: Optional[Set[str]] = None,
 ) -> Tuple[str, bool, List[str]]:
     tgt = root / primary_tgt
     is_rust = tgt.suffix == ".rs"
     parsed = (
-        _ext_parse_rs(root, tgt, set(), strip_dirs=cfg.strip_dirs)
+        _ext_parse_rs(root, tgt, set(), strip_dirs=cfg.strip_dirs, extra_reserved=extra_reserved)
         if is_rust
-        else _ext_parse_hs(root, tgt, set(), strip_dirs=cfg.strip_dirs)
+        else _ext_parse_hs(root, tgt, set(), strip_dirs=cfg.strip_dirs, extra_reserved=extra_reserved)
     )
     parsed.hs_module = m.module_name
     new_text = _ext_render_module(parsed, is_rust, max_loc=cfg.max_loc)
@@ -2695,13 +2632,14 @@ def _resolve_sync_custom_body(
     primary_tgt: str,
     outline_text: str,
     cfg: SpecConfig,
+    extra_reserved: Optional[Set[str]] = None,
 ) -> Tuple[str, bool, List[str]]:
     tgt = root / primary_tgt
     is_rust = tgt.suffix == ".rs"
     parsed = (
-        _ext_parse_rs(root, tgt, set(), strip_dirs=cfg.strip_dirs)
+        _ext_parse_rs(root, tgt, set(), strip_dirs=cfg.strip_dirs, extra_reserved=extra_reserved)
         if is_rust
-        else _ext_parse_hs(root, tgt, set(), strip_dirs=cfg.strip_dirs)
+        else _ext_parse_hs(root, tgt, set(), strip_dirs=cfg.strip_dirs, extra_reserved=extra_reserved)
     )
     parsed.hs_module = m.module_name
     ext_by_hs = {ef.hs_name: ef for ef in parsed.fns}
@@ -2826,20 +2764,22 @@ def cmd_resolve(
     pruned_cnt = 0
     synced_cnt = 0
     if not prelude_path.is_file():
-        actions.append(("ADD", f"{spec_dir.relative_to(root).as_posix()}/{PRELUDE_NAME}"))
+        actions.append(("ADD", f"{_safe_rel(root, spec_dir)}/{PRELUDE_NAME}"))
         added_cnt += 1
         if not dry_run:
             prelude_path.write_text(EXTRACT_PRELUDE_SRC, encoding="utf-8")
 
+    extra_reserved = _load_prelude_exports(prelude_path)
     sources = _ext_discover_sources(root, scope, explicit_files=(), cfg=eff_cfg)
     mod_to_src, _ = _build_source_spec_map(root, cfg=eff_cfg, scope="all")
     mods = load_spec_modules(root, spec_dir)
+    entry_mod = _resolve_entry_module(spec_dir, cfg=eff_cfg)
     outline_mod: Optional[SpecModule] = None
     spec_mods: List[SpecModule] = []
     for m in mods:
         if m.module_name == "SpecPrelude":
             continue
-        if m.module_name == ENTRY_MODULE_NAME:
+        if m.module_name == entry_mod:
             outline_mod = m
         else:
             spec_mods.append(m)
@@ -2879,11 +2819,11 @@ def cmd_resolve(
 
     # Phase B: sync surviving specs (full pure-Haskell sync & migration for pure auto specs;
     # zoom-preserving sync for custom specs; conceptual specs with no matching source stay untouched).
-    outline_path = spec_dir / f"{ENTRY_MODULE_NAME}.hs"
+    outline_path = spec_dir / f"{entry_mod}.hs"
     outline_text = outline_path.read_text(encoding="utf-8") if outline_path.is_file() else ""
     active_entries: List[Tuple[str, str, str]] = []  # (sort_key, hs_module, rel_target)
     covered_targets: Set[str] = set()
-    used_mods: Set[str] = {"SpecPrelude", ENTRY_MODULE_NAME}
+    used_mods: Set[str] = {"SpecPrelude", entry_mod}
     for m in surviving_mods:
         used_mods.add(m.module_name)
         fp = root / m.rel_path
@@ -2897,15 +2837,6 @@ def cmd_resolve(
         primary_tgt = matched_src.relative_to(root).as_posix()
         covered_targets.add(primary_tgt)
         if m.sync_mode == "declarative":
-            anc_text, anc_changed, anc_notes = _resolve_sync_anchors_in_text(
-                root, orig_text, allow_backfill=False
-            )
-            if anc_changed:
-                detail = f"{m.rel_path} ({'; '.join(anc_notes)})" if anc_notes else m.rel_path
-                actions.append(("SYNC-ANCHOR", detail))
-                synced_cnt += 1
-                if not dry_run:
-                    fp.write_text(anc_text, encoding="utf-8")
             active_entries.append((primary_tgt, m.module_name, primary_tgt))
             continue
         is_rust = matched_src.suffix == ".rs"
@@ -2915,14 +2846,14 @@ def cmd_resolve(
             canon_path = spec_dir / _module_to_rel_path(canon_mod)
             if canon_path.resolve() != fp.resolve() and not canon_path.exists() and canon_mod not in used_mods:
                 parsed = (
-                    _ext_parse_rs(root, matched_src, set(), strip_dirs=eff_cfg.strip_dirs)
+                    _ext_parse_rs(root, matched_src, set(), strip_dirs=eff_cfg.strip_dirs, extra_reserved=extra_reserved)
                     if is_rust
-                    else _ext_parse_hs(root, matched_src, set(), strip_dirs=eff_cfg.strip_dirs)
+                    else _ext_parse_hs(root, matched_src, set(), strip_dirs=eff_cfg.strip_dirs, extra_reserved=extra_reserved)
                 )
                 parsed.hs_module = canon_mod
                 parsed.spec_domain = canon_domain
                 new_text = _ext_render_module(parsed, is_rust, max_loc=eff_cfg.max_loc)
-                canon_rel = canon_path.relative_to(root).as_posix()
+                canon_rel = _safe_rel(root, canon_path)
                 actions.append(("MOVE", f"{m.rel_path} -> {canon_rel}"))
                 synced_cnt += 1
                 used_mods.discard(m.module_name)
@@ -2934,7 +2865,9 @@ def cmd_resolve(
                     fp.unlink()
                     _prune_empty_parent_dirs(fp, spec_dir)
             else:
-                new_text, changed, notes = _resolve_sync_pure_auto(root, m, orig_text, primary_tgt, eff_cfg)
+                new_text, changed, notes = _resolve_sync_pure_auto(
+                    root, m, orig_text, primary_tgt, eff_cfg, extra_reserved=extra_reserved
+                )
                 if changed:
                     detail = f"{m.rel_path} ({'; '.join(notes)})" if notes else m.rel_path
                     actions.append(("MODIFY", detail))
@@ -2942,24 +2875,16 @@ def cmd_resolve(
                     if not dry_run:
                         fp.write_text(new_text, encoding="utf-8")
         else:
-            anc_text, anc_changed, anc_notes = _resolve_sync_anchors_in_text(
-                root, orig_text, allow_backfill=False
-            )
-            body_changed = False
-            body_notes: List[str] = []
-            final_text = anc_text
             if matched_src.suffix in (".rs", ".hs"):
                 final_text, body_changed, body_notes = _resolve_sync_custom_body(
-                    root, m, anc_text, primary_tgt, outline_text, eff_cfg
+                    root, m, orig_text, primary_tgt, outline_text, eff_cfg, extra_reserved=extra_reserved
                 )
-            if body_changed or anc_changed:
-                all_notes = anc_notes + body_notes
-                tag = "MODIFY" if body_changed else "SYNC-ANCHOR"
-                detail = f"{m.rel_path} ({'; '.join(all_notes)})" if all_notes else m.rel_path
-                actions.append((tag, detail))
-                synced_cnt += 1
-                if not dry_run:
-                    fp.write_text(final_text, encoding="utf-8")
+                if body_changed:
+                    detail = f"{m.rel_path} ({'; '.join(body_notes)})" if body_notes else m.rel_path
+                    actions.append(("MODIFY", detail))
+                    synced_cnt += 1
+                    if not dry_run:
+                        fp.write_text(final_text, encoding="utf-8")
         active_entries.append((primary_tgt, eff_mod_name, primary_tgt))
 
     # Phase C: generate new specs for uncovered source files.
@@ -2970,13 +2895,13 @@ def cmd_resolve(
             continue
         is_rust = fp.suffix == ".rs"
         ext_mod = (
-            _ext_parse_rs(root, fp, used_mods, strip_dirs=eff_cfg.strip_dirs)
+            _ext_parse_rs(root, fp, used_mods, strip_dirs=eff_cfg.strip_dirs, extra_reserved=extra_reserved)
             if is_rust
-            else _ext_parse_hs(root, fp, used_mods, strip_dirs=eff_cfg.strip_dirs)
+            else _ext_parse_hs(root, fp, used_mods, strip_dirs=eff_cfg.strip_dirs, extra_reserved=extra_reserved)
         )
         new_ext_mods.append(ext_mod)
         out_path = spec_dir / _module_to_rel_path(ext_mod.hs_module)
-        out_rel = out_path.relative_to(root).as_posix()
+        out_rel = _safe_rel(root, out_path)
         actions.append(("ADD", f"{out_rel} (from {rel})"))
         added_cnt += 1
         if not dry_run:
@@ -2986,31 +2911,23 @@ def cmd_resolve(
 
     active_entries.sort(key=lambda e: e[0])
 
-    # Phase D: safely sync Outline.hs (regenerate only auto-managed outlines).
+    # Phase D: safely sync entry module (regenerate only auto-managed entry modules).
     outline_rel = (
         outline_mod.rel_path
         if outline_mod is not None
-        else outline_path.relative_to(root).as_posix()
+        else _safe_rel(root, outline_path)
     )
     outline_text = outline_path.read_text(encoding="utf-8") if outline_path.is_file() else ""
     if _resolve_is_auto_outline(outline_mod, outline_text) and active_entries:
-        default_target = CONFIG_FILENAME if (root / CONFIG_FILENAME).is_file() else active_entries[0][2]
-        new_outline_text = _ext_render_outline((), default_target)
+        new_outline_text = _ext_render_outline((), entry_module=entry_mod)
         if new_outline_text != outline_text:
             actions.append(("SYNC-OUTLINE", outline_rel))
             synced_cnt += 1
             if not dry_run:
                 outline_path.write_text(new_outline_text, encoding="utf-8")
     elif outline_path.is_file():
-        new_outline_text, changed, notes = _resolve_sync_anchors_in_text(root, outline_text, allow_backfill=False)
-        if changed:
-            detail = f"{outline_rel} ({'; '.join(notes)})" if notes else outline_rel
-            actions.append(("SYNC-OUTLINE", detail))
-            synced_cnt += 1
-            if not dry_run:
-                outline_path.write_text(new_outline_text, encoding="utf-8")
         for pmod in pruned_mod_names:
-            if re.search(rf"\b{re.escape(pmod)}\b", new_outline_text):
+            if re.search(rf"\b{re.escape(pmod)}\b", outline_text):
                 print(f"[WARN] hand-written {outline_rel} still imports pruned orphan `{pmod}`")
 
     # Phase E: refresh OUTLINE_VERBOSE.txt only when explicitly requested.
@@ -3020,7 +2937,7 @@ def cmd_resolve(
         new_v_text = _render_verbose_outline_text(root, scope, v_entries)
         old_v_text = verbose_path.read_text(encoding="utf-8") if verbose_path.is_file() else ""
         if new_v_text != old_v_text:
-            actions.append(("SYNC-VERBOSE", verbose_path.relative_to(root).as_posix()))
+            actions.append(("SYNC-VERBOSE", _safe_rel(root, verbose_path)))
             synced_cnt += 1
             if not dry_run:
                 verbose_path.write_text(new_v_text, encoding="utf-8")
@@ -3051,8 +2968,30 @@ def cmd_extract(
     verbose: bool = False,
     cfg: Optional[SpecConfig] = None,
 ) -> int:
-    eff_cfg = cfg if cfg is not None else load_spec_config(root)
-    if out_dir.exists() and list(out_dir.rglob("*.hs")) and not force:
+    base_cfg = cfg if cfg is not None else load_spec_config(root)
+    eff_cfg = SpecConfig(
+        spec_dir=base_cfg.spec_dir,
+        roots=list(base_cfg.roots),
+        extensions=list(base_cfg.extensions),
+        strip_dirs=list(base_cfg.strip_dirs),
+        exclude=list(base_cfg.exclude),
+        max_loc=base_cfg.max_loc,
+        entry_module=base_cfg.entry_module,
+    )
+    out_prelude = out_dir / PRELUDE_NAME
+    project_prelude = root / eff_cfg.spec_dir / PRELUDE_NAME
+    if out_prelude.is_file():
+        _apply_prelude_spec_config(out_prelude, eff_cfg)
+    non_prelude_existing = (
+        [
+            p
+            for p in out_dir.rglob("*.hs")
+            if not (p.name == PRELUDE_NAME and p.parent.resolve() == out_dir.resolve())
+        ]
+        if out_dir.exists()
+        else []
+    )
+    if non_prelude_existing and not force:
         print(
             f"[spec-extract:ERR] {out_dir} already contains .hs files. "
             "Use --out-dir tmp/extracted_spec to preview or --force to overwrite.",
@@ -3071,6 +3010,9 @@ def cmd_extract(
     out_dir.mkdir(parents=True, exist_ok=True)
     if force:
         for old in list(out_dir.rglob("*.hs")):
+            # SpecPrelude.hs is the authoritative rule/config SSoT — never delete or overwrite it.
+            if old.name == PRELUDE_NAME and old.parent.resolve() == out_dir.resolve():
+                continue
             old.unlink()
             _prune_empty_parent_dirs(old, out_dir)
         if not verbose:
@@ -3078,24 +3020,32 @@ def cmd_extract(
             if stale_verbose.is_file():
                 stale_verbose.unlink()
 
-    (out_dir / "SpecPrelude.hs").write_text(EXTRACT_PRELUDE_SRC, encoding="utf-8")
-    used_mods: Set[str] = {"SpecPrelude", "Outline"}
+    if not out_prelude.is_file():
+        if project_prelude.is_file() and project_prelude.resolve() != out_prelude.resolve():
+            out_prelude.write_text(project_prelude.read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            out_prelude.write_text(EXTRACT_PRELUDE_SRC, encoding="utf-8")
+    extra_reserved = _load_prelude_exports(out_prelude)
+    entry_mod = _resolve_entry_module(out_dir, cfg=eff_cfg)
+    used_mods: Set[str] = {"SpecPrelude", entry_mod}
     mods: List[_ExtModule] = []
     for fp in sources:
         is_rust = fp.suffix == ".rs"
         mod = (
-            _ext_parse_rs(root, fp, used_mods, strip_dirs=eff_cfg.strip_dirs)
+            _ext_parse_rs(root, fp, used_mods, strip_dirs=eff_cfg.strip_dirs, extra_reserved=extra_reserved)
             if is_rust
-            else _ext_parse_hs(root, fp, used_mods, strip_dirs=eff_cfg.strip_dirs)
+            else _ext_parse_hs(root, fp, used_mods, strip_dirs=eff_cfg.strip_dirs, extra_reserved=extra_reserved)
         )
         mods.append(mod)
         out_path = out_dir / _module_to_rel_path(mod.hs_module)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(_ext_render_module(mod, is_rust, max_loc=eff_cfg.max_loc), encoding="utf-8")
 
-    default_target = CONFIG_FILENAME if (root / CONFIG_FILENAME).is_file() else mods[0].rel_path
-    (out_dir / "Outline.hs").write_text(
-        _ext_render_outline(sorted(mods, key=lambda m: m.rel_path), default_target),
+    (out_dir / f"{entry_mod}.hs").write_text(
+        _ext_render_outline(
+            sorted(mods, key=lambda m: m.rel_path),
+            entry_module=entry_mod,
+        ),
         encoding="utf-8",
     )
     verbose_msg = ""
@@ -3228,48 +3178,24 @@ def cmd_run(
             ]
         )
     else:
-        target_mod = module or "Outline"
+        target_mod = module or _resolve_entry_module(spec_dir)
         if target_mod not in by_name:
             print(f"[spec-run:FAIL] unknown module: {target_mod}")
             return 1
         main_fn = by_name[target_mod].functions.get("main")
-        if main_fn is not None and re.search(r"::\s*IO\s*\(\s*\)", main_fn.signature):
-            main_src = "\n".join(
-                [
-                    "module SpecRunnerMain (specRunnerMain) where",
-                    f"import qualified {target_mod} as TargetEntry",
-                    "",
-                    "specRunnerMain :: IO ()",
-                    "specRunnerMain = TargetEntry.main",
-                    "",
-                ]
-            )
-        elif "specExamples" not in by_name[target_mod].functions:
-            print(f"[spec-run] {target_mod} does not define `main :: IO ()` or `specExamples :: [(String, String)]`.")
-            print('Usage: python3 scripts/spec_tool.py run "<pure Haskell expression>" [--module <Mod>]')
-            return 0
-        else:
-            main_src = "\n".join(
-                [
-                    "{-# LANGUAGE TypeApplications #-}",
-                    "module SpecRunnerMain (specRunnerMain) where",
-                    f"import {target_mod} (specExamples)",
-                    *_runner_helpers_hs(),
-                    "",
-                    "specRunnerMain :: IO ()",
-                    "specRunnerMain = do",
-                    "  tags <- mapM (uncurry evalCase) specExamples",
-                    '  let evalCnt = length (filter (== "EVAL") tags)',
-                    '      leafCnt = length (filter (== "LEAF") tags)',
-                    '      errCnt = length (filter (== "ERROR") tags)',
-                    "  if errCnt > 0",
-                    "    then do",
-                    '      putStrLn ("[spec-run:FAIL] evaluated=" <> show evalCnt <> " leaves=" <> show leafCnt <> " errors=" <> show errCnt)',
-                    "      exitFailure",
-                    '    else putStrLn ("[spec-run:PASS] evaluated=" <> show evalCnt <> " leaves=" <> show leafCnt)',
-                    "",
-                ]
-            )
+        if main_fn is None or not re.search(r"::\s*IO\s*\(\s*\)", main_fn.signature):
+            print(f"[spec-run:FAIL] {target_mod} must declare `main :: IO ()`")
+            return 1
+        main_src = "\n".join(
+            [
+                "module SpecRunnerMain (specRunnerMain) where",
+                f"import qualified {target_mod} as TargetEntry",
+                "",
+                "specRunnerMain :: IO ()",
+                "specRunnerMain = TargetEntry.main",
+                "",
+            ]
+        )
 
     with tempfile.TemporaryDirectory(prefix="ubx_spec_run_") as run_tmp:
         bin_path = pathlib.Path(run_tmp) / "spec_runner"
@@ -3297,9 +3223,10 @@ def cmd_check(
         print(f"[spec-check:FAIL] missing directory: {spec_dir}")
         return 1
     files = sorted(spec_dir.rglob("*.hs"))
+    entry_mod = _resolve_entry_module(spec_dir)
     hits: List[str] = []
     for fp in files:
-        hits.extend(audit_spec_file(root, fp, max_loc=max_loc))
+        hits.extend(audit_spec_file(root, fp, max_loc=max_loc, entry_module=entry_mod))
     if not no_ghc:
         hits.extend(run_ghc_check(root, spec_dir, files))
     if hits:
@@ -3799,10 +3726,10 @@ def format_verbose_outline_tree(
                     t_last = ti == len(targets) - 1
                     t_conn = "└── " if t_last else "├── "
                     t_child = child_prefix + ("    " if t_last else "│   ")
-                    out.append(f"{child_prefix}{t_conn}@target: {entry['target']}")
+                    out.append(f"{child_prefix}{t_conn}target: {entry['target']}")
                     _render_box_nodes(_parse_indented_tree(entry["tree"]), t_child, out)  # type: ignore[arg-type]
             else:
-                out.append(f"{prefix}{conn}{fname} (no @target)")
+                out.append(f"{prefix}{conn}{fname} (no target)")
             if depth == 0 and not is_last and entries[idx + 1][0] == "dir":
                 out.append(f"{prefix}│")
 
@@ -3938,7 +3865,7 @@ def _compare_modules(before: Optional[SpecModule], after: Optional[SpecModule]) 
 def compute_spec_diff(
     root: pathlib.Path, spec_dir: pathlib.Path, base: str, staged: bool
 ) -> Dict[str, object]:
-    spec_rel = str(spec_dir.relative_to(root)).replace("\\", "/")
+    spec_rel = _safe_rel(root, spec_dir)
     rc_base, _ = _git_stdout(root, ["rev-parse", "--verify", base])
     has_base = rc_base == 0
 
@@ -3960,7 +3887,7 @@ def compute_spec_diff(
                     changed_paths.add(p)
 
     all_spec_files = sorted(
-        str(fp.relative_to(root)).replace("\\", "/") for fp in spec_dir.rglob("*.hs")
+        _safe_rel(root, fp) for fp in spec_dir.rglob("*.hs")
     )
     untouched = [p for p in all_spec_files if p not in changed_paths and pathlib.Path(p).name != PRELUDE_NAME]
 
@@ -3994,7 +3921,7 @@ def compute_spec_diff(
                 inferred = mod_to_src[mod_ref.module_name].relative_to(root).as_posix()
             if inferred:
                 targets = [inferred]
-        anchors = [asdict(a) for a in (mod_ref.anchors if mod_ref else [])]
+        deliverables = list(mod_ref.derivation_exports) if mod_ref else []
         affected_targets.update(targets)
 
         hunk_lines = list(
@@ -4012,7 +3939,7 @@ def compute_spec_diff(
                 "path": rel,
                 "module": (after_mod or before_mod).module_name if (after_mod or before_mod) else rel,
                 "targets": targets,
-                "anchors": anchors,
+                "deliverables": deliverables,
                 "events": events,
                 "hunks": hunk_lines,
             }
@@ -4040,7 +3967,7 @@ def cmd_diff(root: pathlib.Path, spec_dir: pathlib.Path, base: str, staged: bool
     print(f"[spec-diff] base={data['base'] or '(unborn)'} staged={data['staged']}")
     for entry in changed:  # type: ignore[union-attr]
         print(f"\n=== {entry['module']} ({entry['path']}) ===")
-        print(f"  @target: {', '.join(entry['targets']) or '(none)'}")
+        print(f"  target: {', '.join(entry['targets']) or '(none)'}")
         for ev in entry["events"]:
             extra = f" — \"{ev['intent']}\"" if ev.get("intent") else ""
             print(f"  * {ev['change']}: {ev['name']}{extra}")
@@ -4050,7 +3977,7 @@ def cmd_diff(root: pathlib.Path, spec_dir: pathlib.Path, base: str, staged: bool
                 print("  " + hl)
             if len(entry["hunks"]) > 80:
                 print(f"  ... ({len(entry['hunks']) - 80} more lines)")
-    print(f"\nAffected @target files ({len(data['affected_targets'])}): {', '.join(data['affected_targets']) or '(none)'}")
+    print(f"\nAffected target files ({len(data['affected_targets'])}): {', '.join(data['affected_targets']) or '(none)'}")
     print(f"Untouched spec modules (skip full audit): {', '.join(data['untouched_modules']) or '(none)'}")
     return 0
 
@@ -4060,17 +3987,6 @@ def check_anchors_data(root: pathlib.Path, spec_dir: pathlib.Path) -> Tuple[List
     ok_lines: List[str] = []
     warn_lines: List[str] = []
     for mod in mods:
-        for anch in mod.anchors:
-            tgt = root / anch.path
-            if not tgt.is_file():
-                warn_lines.append(f"[DRIFT-WARN] {mod.rel_path}: missing anchor file `{anch.path}`")
-                continue
-            body = tgt.read_text(encoding="utf-8")
-            for sym in anch.symbols:
-                if re.search(rf"\b{re.escape(sym)}\b", body):
-                    ok_lines.append(f"[OK] {mod.rel_path}: {anch.path} :: {sym}")
-                else:
-                    warn_lines.append(f"[DRIFT-WARN] {mod.rel_path}: missing symbol `{sym}` in `{anch.path}`")
         if mod.module_name == "SpecPrelude":
             continue
         target_bodies: List[str] = []
@@ -4117,29 +4033,17 @@ def run_self_test() -> int:
         (root / "src" / "demo.rs").write_text("pub fn alpha() {}\npub struct State {}\n", encoding="utf-8")
         (root / "src" / "Demo.hs").write_text("module Demo where\nbeta :: Int\nbeta = 1\n", encoding="utf-8")
 
-        prelude_src = (
-            "{-# LANGUAGE GHC2021 #-}\n"
-            "module SpecPrelude (leaf, leafOn, (|>)) where\n"
-            "leaf :: String -> a\n"
-            'leaf m = error ("SPEC_LEAF: " <> m)\n'
-            "leafOn :: d -> String -> a\n"
-            'leafOn !_d m = error ("SPEC_LEAF: " <> m)\n'
-            "infixl 1 |>\n"
-            "(|>) :: a -> (a -> b) -> b\n"
-            "x |> f = f x\n"
-        )
-        (specs / "SpecPrelude.hs").write_text(prelude_src, encoding="utf-8")
+        (specs / "SpecPrelude.hs").write_text(EXTRACT_PRELUDE_SRC, encoding="utf-8")
 
         valid_v1 = (
             "{-# LANGUAGE GHC2021 #-}\n"
             "{-# LANGUAGE OverloadedRecordDot #-}\n"
-            "-- @spec-domain: demo\n"
-            "-- @target: src/demo.rs\n"
-            "-- @anchor: src/demo.rs :: alpha, State\n"
-            "-- @anchor: src/Demo.hs :: beta\n"
-            "module DemoSpec (Phase (..), runDemo) where\n"
-            "import SpecPrelude (leafOn, (|>))\n"
+            "module DemoSpec (Phase (..), demoSpec, runDemo) where\n"
+            "import SpecPrelude\n"
             "data Phase = Init | Done deriving (Eq, Show)\n"
+            "demoSpec :: SpecDerivation\n"
+            'demoSpec = mkSpec "DemoSpec"\n'
+            '  |> withOutputs [TargetFile "src/demo.rs", MustExport ["alpha", "State"]]\n'
             "runDemo ::\n"
             "  Phase ->\n"
             "  Phase\n"
@@ -4162,13 +4066,12 @@ def run_self_test() -> int:
         # 2. outline classifies EXPANDED, LEAF, inline leaf, guard callees, and multiline signature.
         out = build_outline_data(load_spec_modules(root, specs), None)
         mod_out = out["modules"][0]  # type: ignore[index]
-        if mod_out["expanded"] != 2 or mod_out["leaves"] != 1 or mod_out["inline_leaves"] != 1:
+        if mod_out["expanded"] != 3 or mod_out["leaves"] != 1 or mod_out["inline_leaves"] != 1:
             failures.append(f"Unexpected outline counts: {mod_out}")
 
         # 2b. guard callee extraction + cross-module [REF] rendering.
         guard_src = (
             "{-# LANGUAGE GHC2021 #-}\n"
-            "-- @target: src/demo.rs\n"
             "module GuardSpec (entry) where\n"
             "import DemoSpec (runDemo, Phase (..))\n"
             "import SpecPrelude (leafOn)\n"
@@ -4199,18 +4102,18 @@ def run_self_test() -> int:
             failures.append(f"Expected untracked {DEFAULT_SPEC_DIR}/*.hs via -uall, got {untracked_paths}")
         (specs / "GuardSpec.hs").unlink()
 
-        # 3. check-anchors validates both .rs and .hs and detects missing symbols.
+        # 3. check-anchors validates SpecDerivation deliverables and detects missing symbols.
         ok_a, warn_a = check_anchors_data(root, specs)
         if len(ok_a) != 3 or len(warn_a) != 0:
             failures.append(f"Unexpected anchors result: ok={ok_a} warn={warn_a}")
         bad_anchor = specs / "DemoSpec.hs"
-        bad_anchor.write_text(valid_v1.replace("beta", "missing_sym"), encoding="utf-8")
+        bad_anchor.write_text(valid_v1.replace('"State"', '"MissingSym"'), encoding="utf-8")
         _, warn_b = check_anchors_data(root, specs)
         if len(warn_b) != 1:
-            failures.append(f"Expected 1 missing anchor warning, got {warn_b}")
+            failures.append(f"Expected 1 missing deliverable warning, got {warn_b}")
         bad_anchor.write_text(valid_v1, encoding="utf-8")
 
-        # 4b. diff detects FN_DRILLED_DOWN (LEAF -> EXPANDED) and isolates @target.
+        # 4b. diff detects FN_DRILLED_DOWN (LEAF -> EXPANDED) and isolates target.
         subprocess.run(["git", "add", "."], cwd=str(root), check=True)
         subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(root), check=True)
 
@@ -4228,7 +4131,7 @@ def run_self_test() -> int:
 
         # 5. relaxed guards: >200 LOC, extensions, System.IO, IO () are allowed;
         # ambiguous intent (undefined, error "TODO...", empty leaf, -fdefer-type-errors) still fails;
-        # missing @target still passes `check`.
+        # missing TargetFile still passes `check`.
         flex_file = specs / "BadSpec.hs"
         flex_src = (
             "{-# LANGUAGE DataKinds #-}\n"
@@ -4278,53 +4181,53 @@ def run_self_test() -> int:
             failures.append("Expected minimal draft spec with omitted export list and unused helper/param to PASS `check`")
         flex_file.unlink()
 
-        # 6. Outline.main validation + ordering + build + run (no Main.main collision).
-        outline_missing_main = (
+        # 6. Main.main validation + ordering + build + run.
+        main_missing_fn = (
             "{-# LANGUAGE GHC2021 #-}\n"
-            "-- @target: src/demo.rs\n"
-            "module Outline (specExamples) where\n"
+            "module Main (specExamples) where\n"
             "specExamples :: [(String, String)]\n"
             "specExamples = []\n"
         )
-        outline_path = specs / "Outline.hs"
-        outline_path.write_text(outline_missing_main, encoding="utf-8")
-        if not any("must declare a `main` entry function" in h for h in audit_spec_file(root, outline_path)):
-            failures.append("Expected audit violation when Outline.hs omits `main`")
+        main_path = specs / "Main.hs"
+        main_path.write_text(main_missing_fn, encoding="utf-8")
+        if not any("must declare a `main` entry function" in h for h in audit_spec_file(root, main_path)):
+            failures.append("Expected audit violation when Main.hs omits `main`")
 
-        outline_src = (
+        main_src = (
             "{-# LANGUAGE GHC2021 #-}\n"
-            "-- @target: src/demo.rs\n"
-            "module Outline (main, leafDemo, specExamples) where\n"
+            "module Main (main, entryStep, leafDemo, specExamples) where\n"
             "import DemoSpec (Phase (..), runDemo)\n"
-            "import SpecPrelude (leafOn)\n"
-            "main :: Phase -> Phase\n"
-            "main = runDemo\n"
+            "import SpecPrelude\n"
+            "entryStep :: Phase -> Phase\n"
+            "entryStep = runDemo\n"
             "leafDemo :: Phase -> Phase\n"
             'leafDemo p = leafOn p "Synthetic leaf"\n'
             "specExamples :: [(String, String)]\n"
             "specExamples =\n"
-            '  [ ("done", show (main Done))\n'
+            '  [ ("done", show (entryStep Done))\n'
             '  , ("leaf", show (leafDemo Init))\n'
             "  ]\n"
+            "main :: IO ()\n"
+            "main = verifySpecs [] specExamples\n"
         )
-        outline_path.write_text(outline_src, encoding="utf-8")
+        main_path.write_text(main_src, encoding="utf-8")
         full_outline = build_outline_data(load_spec_modules(root, specs), None)
         first_mod = full_outline["modules"][0]  # type: ignore[index]
         first_tree = "\n".join(first_mod["tree"])
-        if first_mod["module"] != "Outline" or first_mod["entry"] != "main":
-            failures.append(f"Expected Outline with entry=main first, got {first_mod}")
+        if first_mod["module"] != "Main" or first_mod["entry"] != "main":
+            failures.append(f"Expected Main with entry=main first, got {first_mod}")
         if "- main [ENTRY / EXPANDED]" not in first_tree:
-            failures.append(f"Expected `- main [ENTRY / EXPANDED]` in Outline tree, got:\n{first_tree}")
+            failures.append(f"Expected `- main [ENTRY / EXPANDED]` in Main tree, got:\n{first_tree}")
         if cmd_build(root, specs) != 0:
-            failures.append("Expected `build` to pass on DemoSpec + Outline")
-        if cmd_run(root, specs, expr="main Done") != 0:
-            failures.append("Expected `run` inline `main Done` [EVAL] to pass")
-        if cmd_run(root, specs, expr="Outline.main Done") != 0:
-            failures.append("Expected `run` inline `Outline.main Done` [EVAL] to pass")
+            failures.append("Expected `build` to pass on DemoSpec + Main")
+        if cmd_run(root, specs, expr="entryStep Done") != 0:
+            failures.append("Expected `run` inline `entryStep Done` [EVAL] to pass")
+        if cmd_run(root, specs, expr="Main.entryStep Done") != 0:
+            failures.append("Expected `run` inline `Main.entryStep Done` [EVAL] to pass")
         if cmd_run(root, specs, expr="leafDemo Init") != 0:
             failures.append("Expected `run` inline [LEAF] to pass")
         if cmd_run(root, specs) != 0:
-            failures.append("Expected `run` default Outline.specExamples to pass")
+            failures.append("Expected `run` default Main.main IO () to pass")
 
         # 7. extract bootstraps empty dir for both .rs and .hs and guards non-empty overwrite.
         ext_rs_dir = root / "tmp_ext_rs"
@@ -4398,14 +4301,13 @@ def run_self_test() -> int:
         alpha_spec = res_specs / "GhDomain" / "Alpha.hs"
         alpha_custom = (
             "{-# LANGUAGE GHC2021 #-}\n"
-            "-- @anchor: crates/gh_domain/src/alpha.rs :: keep_me, gone_fn\n"
             "module GhDomain.Alpha (customExpanded) where\n"
             "import SpecPrelude (leafOn)\n"
             "customExpanded :: Int -> Int\n"
             "customExpanded x = leafOn x \"Custom keep note\"\n"
         )
         alpha_spec.write_text(alpha_custom, encoding="utf-8")
-        # Hand-written conceptual spec with no @target and no matching source file must be preserved.
+        # Hand-written conceptual spec with no TargetFile and no matching source file must be preserved.
         design_note = res_specs / "DesignNote.hs"
         design_note.write_text(
             "{-# LANGUAGE GHC2021 #-}\n"
@@ -4441,9 +4343,7 @@ def run_self_test() -> int:
         alpha_after = alpha_spec.read_text(encoding="utf-8")
         if "customExpanded" not in alpha_after or "Custom keep note" not in alpha_after:
             failures.append("Expected `resolve` to preserve customExpanded and custom leafOn note")
-        if "gone_fn" in alpha_after:
-            failures.append("Expected `resolve` to prune gone_fn from GhDomain/Alpha.hs @anchor")
-        # Path-based diff infers affected_targets even without -- @target: metadata.
+        # Path-based diff infers affected_targets even without TargetFile metadata.
         subprocess.run(["git", "init", "-q"], cwd=str(res_root), check=True)
         subprocess.run(["git", "config", "user.email", "t@t"], cwd=str(res_root), check=True)
         subprocess.run(["git", "config", "user.name", "t"], cwd=str(res_root), check=True)
@@ -4456,19 +4356,21 @@ def run_self_test() -> int:
         if cmd_resolve(res_root, res_specs, scope="domain") != 0:
             failures.append("Expected second idempotent `resolve` run to pass")
 
-        # 10. Default scope ("all") scans all crates hierarchically, honoring spec_headers.ini exclusions.
+        # 10. Default scope ("all") scans all crates hierarchically, honoring SpecPrelude.specProjectConfig exclusions.
         all_root = root / "all_scope_proj"
-        all_root.mkdir(parents=True, exist_ok=True)
-        (all_root / CONFIG_FILENAME).write_text(
-            "[spec]\n"
-            "spec_dir = spec_headers\n"
-            "roots = crates/*/src\n"
-            "extensions = .rs\n"
-            "strip_dirs = crates, src\n"
-            "exclude = lib.rs, main.rs, mod.rs\n"
-            "max_loc = 200\n",
-            encoding="utf-8",
+        all_specs = all_root / DEFAULT_SPEC_DIR
+        all_specs.mkdir(parents=True, exist_ok=True)
+        all_prelude = (
+            EXTRACT_PRELUDE_SRC.replace(
+                'roots = ["crates/*/src", "packages/*/src", "src"]',
+                'roots = ["crates/*/src"]',
+            )
+            .replace('extensions = [".rs", ".hs"]', 'extensions = [".rs"]')
+            .replace('stripDirs = ["crates", "packages", "src"]', 'stripDirs = ["crates", "src"]')
+            .replace("exclude = []", 'exclude = ["lib.rs", "main.rs", "mod.rs"]')
+            .replace("maxLoc = 0", "maxLoc = 200")
         )
+        (all_specs / "SpecPrelude.hs").write_text(all_prelude, encoding="utf-8")
         for crate_name, fname, body in (
             ("gh_domain", "lib.rs", "pub mod rules;\n"),
             ("gh_domain", "rules.rs", "pub fn rule_fn() {}\n"),
@@ -4496,50 +4398,25 @@ def run_self_test() -> int:
             "GhDomain/Rules.hs",
             "GhApp/Menu.hs",
             "GhCli/ToolCmd.hs",
-            "Outline.hs",
+            "Main.hs",
             "SpecPrelude.hs",
         }
         actual_specs = {p.relative_to(all_specs).as_posix() for p in all_specs.rglob("*.hs")}
         if actual_specs != expected_specs:
             failures.append(f"Expected default resolve specs {expected_specs}, got {actual_specs}")
-        outline_after_ext = (all_specs / "Outline.hs").read_text(encoding="utf-8")
+        outline_after_ext = (all_specs / "Main.hs").read_text(encoding="utf-8")
         if cmd_resolve(all_root, all_specs) != 0:
             failures.append("Expected repeated `resolve` to pass idempotently")
-        if (all_specs / "Outline.hs").read_text(encoding="utf-8") != outline_after_ext:
-            failures.append("Expected repeated `resolve` to keep Outline.hs identical")
+        if (all_specs / "Main.hs").read_text(encoding="utf-8") != outline_after_ext:
+            failures.append("Expected repeated `resolve` to keep Main.hs identical")
 
-        # Deleting an unwanted spec file must not break Outline.hs or `check`.
+        # Deleting an unwanted spec file must not break Main.hs or `check`.
         tool_spec = all_specs / "GhCli" / "ToolCmd.hs"
         tool_spec.unlink()
         if cmd_check(all_root, all_specs, no_ghc=False) != 0:
             failures.append("Expected `check` to pass after deleting an unwanted spec file")
         if cmd_resolve(all_root, all_specs) != 0 or not tool_spec.is_file():
             failures.append("Expected `resolve` to cleanly restore deleted spec when user chooses to sync")
-
-        # Verify legacy flat spec with step* stub migrates cleanly to clean hierarchical module.
-        new_menu_spec = all_specs / "GhApp" / "Menu.hs"
-        legacy_menu_spec = all_specs / "AppMenuSpec.hs"
-        legacy_menu_spec.write_text(
-            "{-# LANGUAGE GHC2021 #-}\n"
-            "-- @spec-domain: menu\n"
-            "-- @target: crates/gh_app/src/menu.rs\n"
-            "-- @anchor: crates/gh_app/src/menu.rs :: open_menu\n"
-            "module AppMenuSpec (stepAppMenuSpec, openMenuSpec) where\n"
-            "import SpecPrelude (leafOn)\n"
-            "stepAppMenuSpec :: String -> String\n"
-            'stepAppMenuSpec ctx = leafOn ctx "Reverse-extracted outline for crates/gh_app/src/menu.rs (1 fn(s))"\n'
-            "openMenuSpec :: String -> String\n"
-            'openMenuSpec ctx = leafOn ctx "open_menu: pub fn open_menu()"\n',
-            encoding="utf-8",
-        )
-        new_menu_spec.unlink()
-        if cmd_resolve(all_root, all_specs) != 0:
-            failures.append("Expected legacy flat -> clean hierarchical `resolve` migration to pass")
-        if legacy_menu_spec.exists() or not new_menu_spec.is_file():
-            failures.append("Expected AppMenuSpec.hs to migrate to GhApp/Menu.hs")
-        menu_txt = new_menu_spec.read_text(encoding="utf-8")
-        if "openMenu" not in menu_txt or "stepAppMenuSpec" in menu_txt:
-            failures.append(f"Expected clean function name `openMenu` without legacy step stub, got:\n{menu_txt}")
 
         # 11. resolve performs declaration-level ADD / DELETE / MODIFY for pure auto and mixed custom specs.
         mod_root = root / "resolve_modify_proj"
@@ -4608,7 +4485,7 @@ def run_self_test() -> int:
         if mixed_spec_path.read_text(encoding="utf-8") != mixed_after:
             failures.append("Expected GhDomain/MixedMod.hs to be unchanged on second resolve")
 
-        # 12. Without spec_headers.ini, zero files are silently excluded (empty lib.rs compiles cleanly).
+        # 12. With default SpecPrelude.specProjectConfig (exclude = []), zero files are silently excluded.
         no_ini_root = root / "no_ini_proj"
         no_ini_src = no_ini_root / "crates" / "core" / "src"
         no_ini_src.mkdir(parents=True)
@@ -4616,10 +4493,10 @@ def run_self_test() -> int:
         (no_ini_src / "util.rs").write_text("pub fn map() {}\npub fn init() {}\n", encoding="utf-8")
         no_ini_specs = no_ini_root / DEFAULT_SPEC_DIR
         if cmd_resolve(no_ini_root, no_ini_specs) != 0:
-            failures.append("Expected no-ini `resolve` including empty lib.rs and Prelude-named fns to pass")
+            failures.append("Expected default `resolve` including empty lib.rs and Prelude-named fns to pass")
         no_ini_files = {p.relative_to(no_ini_specs).as_posix() for p in no_ini_specs.rglob("*.hs")}
-        if no_ini_files != {"Core/Lib.hs", "Core/Util.hs", "Outline.hs", "SpecPrelude.hs"}:
-            failures.append(f"Expected zero silent exclusions without .ini, got {no_ini_files}")
+        if no_ini_files != {"Core/Lib.hs", "Core/Util.hs", "Main.hs", "SpecPrelude.hs"}:
+            failures.append(f"Expected zero silent exclusions with default config, got {no_ini_files}")
         util_txt = (no_ini_specs / "Core" / "Util.hs").read_text(encoding="utf-8")
         if "map'" not in util_txt or "init'" not in util_txt:
             failures.append(f"Expected Prelude collisions escaped with `'`, got:\n{util_txt}")
@@ -4642,13 +4519,13 @@ def run_self_test() -> int:
         fmt_data = {
             "modules": [
                 {
-                    "module": "Outline",
-                    "path": "spec_headers/Outline.hs",
+                    "module": "Main",
+                    "path": "spec_headers/Main.hs",
                     "domain": "",
                     "entry": "main",
                     "loc": 20,
                     "targets": [],
-                    "types": ["OutlineState"],
+                    "types": ["SpecState"],
                     "expanded": 0,
                     "leaves": 1,
                     "inline_leaves": 0,
@@ -4688,7 +4565,7 @@ def run_self_test() -> int:
         full_txt = "\n".join(format_outline_tree(fmt_data, "spec_headers", call_graphs=fmt_calls))
         for tok in (
             "spec_headers/ (2 modules, 62 LOC)",
-            "├── Outline.hs (20 LOC) [entry: main] ── OutlineState",
+            "├── Main.hs (20 LOC) [entry: main] ── SpecState",
             "└── Pkg/ (1 module)",
             "    └── Sub/ (1 module)",
             "        └── Mod.hs (42 LOC) ── Alpha, Beta",
@@ -4811,9 +4688,9 @@ def run_self_test() -> int:
             'autoFn ctx = leafOn ctx "auto_fn: pub fn auto_fn()"\n',
             encoding="utf-8",
         )
-        (nix_specs / "Outline.hs").write_text(
+        (nix_specs / "Main.hs").write_text(
             "{-# LANGUAGE GHC2021 #-}\n"
-            "module Outline (main, specExamples) where\n"
+            "module Main (main, specExamples) where\n"
             "import SpecPrelude\n"
             "import qualified GhDomain.DeclMod as DeclMod\n"
             "specExamples :: [(String, String)]\n"
@@ -4827,20 +4704,22 @@ def run_self_test() -> int:
         if cmd_check_anchors(nix_root, nix_specs, strict=True) != 0:
             failures.append("Expected Nix-style deliverables to pass check-anchors --strict")
         if cmd_run(nix_root, nix_specs) != 0:
-            failures.append("Expected Nix-style Outline.main IO () to pass cmd_run")
-        ghc_bin = shutil.which("ghc")
-        if ghc_bin:
+            failures.append("Expected Nix-style Main.main IO () to pass cmd_run")
+        runghc_bin = shutil.which("runghc")
+        if runghc_bin:
             st_proc = subprocess.run(
-                [ghc_bin, "-e", "Outline.main", f"-i{nix_specs}", str(nix_specs / "Outline.hs")],
+                [runghc_bin, f"-i{nix_specs}", str(nix_specs / "Main.hs")],
                 cwd=str(nix_root),
                 capture_output=True,
                 text=True,
                 check=False,
             )
             if st_proc.returncode != 0 or "[spec-verify:PASS]" not in st_proc.stdout:
-                failures.append(f"Expected standalone ghc -e Outline.main to pass, got rc={st_proc.returncode}\n{st_proc.stdout}\n{st_proc.stderr}")
+                failures.append(f"Expected standalone runghc Main.hs to pass, got rc={st_proc.returncode}\n{st_proc.stdout}\n{st_proc.stderr}")
             if _find_leaked_artifacts(nix_root, nix_specs):
-                failures.append("Expected standalone ghc -e Outline.main to leave zero .hi/.o artifacts")
+                failures.append("Expected standalone runghc Main.hs to leave zero .hi/.o artifacts")
+        ghc_bin = shutil.which("ghc")
+        if ghc_bin:
             # Compile-time undefined trap: open import SpecPrelude (GHC ambiguity error).
             trap_open = nix_root / "TrapOpen.hs"
             trap_open.write_text("module TrapOpen where\nimport SpecPrelude\nf :: Int\nf = undefined\n", encoding="utf-8")
@@ -4871,8 +4750,8 @@ def run_self_test() -> int:
             bdir = bad_nix / bname
             bdir.mkdir(parents=True)
             (bdir / "SpecPrelude.hs").write_text(EXTRACT_PRELUDE_SRC, encoding="utf-8")
-            (bdir / "Outline.hs").write_text(
-                f"module Outline (main) where\nimport SpecPrelude\nmain :: IO ()\nmain = {bbody}\n",
+            (bdir / "Main.hs").write_text(
+                f"module Main (main) where\nimport SpecPrelude\nmain :: IO ()\nmain = {bbody}\n",
                 encoding="utf-8",
             )
             if cmd_run(nix_root, bdir) == 0:
@@ -4894,7 +4773,7 @@ def run_self_test() -> int:
         if "autoExtra" not in (decl_dir / "AutoMod.hs").read_text(encoding="utf-8"):
             failures.append("Expected AutoInventory sibling spec to track new auto_extra function")
 
-        # Verify `specProjectConfig` in SpecPrelude.hs works without any spec_headers.ini file.
+        # Verify `specProjectConfig` in SpecPrelude.hs drives scanning and exclusions.
         cfg_root = root / "prelude_cfg_proj"
         cfg_src = cfg_root / "crates" / "gh_domain" / "src"
         cfg_src.mkdir(parents=True)
@@ -4926,6 +4805,31 @@ def run_self_test() -> int:
             failures.append("Expected SpecPrelude.specProjectConfig exclusions to skip lib.rs and skip_me.rs")
         if not (cfg_specs / "GhDomain" / "Kept.hs").is_file():
             failures.append("Expected SpecPrelude.specProjectConfig to generate GhDomain/Kept.hs")
+
+        # Verify `extract --force` preserves custom SpecPrelude.hs, respects its exports dynamically,
+        # and supports external --out-dir with --verify.
+        custom_dsl_prelude = (
+            custom_prelude.replace(
+                "  , specToolContract\n  )",
+                "  , specToolContract\n  , customDslHelper\n  )",
+            )
+            + "\ncustomDslHelper :: Int -> Int\ncustomDslHelper x = x + 1\n"
+        )
+        (cfg_specs / "SpecPrelude.hs").write_text(custom_dsl_prelude, encoding="utf-8")
+        (cfg_src / "kept.rs").write_text("pub fn kept_fn() {}\npub fn custom_dsl_helper() {}\n", encoding="utf-8")
+        if cmd_extract(cfg_root, cfg_specs, force=True, verify=True, cfg=load_spec_config(cfg_root)) != 0:
+            failures.append("Expected extract --force --verify with custom SpecPrelude.hs to pass")
+        if (cfg_specs / "SpecPrelude.hs").read_text(encoding="utf-8") != custom_dsl_prelude:
+            failures.append("Expected extract --force to preserve SpecPrelude.hs byte-for-byte")
+        kept_txt = (cfg_specs / "GhDomain" / "Kept.hs").read_text(encoding="utf-8")
+        if "customDslHelper'" not in kept_txt:
+            failures.append(f"Expected dynamic SpecPrelude export collision escaping for customDslHelper', got:\n{kept_txt}")
+        with tempfile.TemporaryDirectory(prefix="spec_ext_outside_") as ext_td:
+            ext_out = pathlib.Path(ext_td)
+            if cmd_extract(cfg_root, ext_out, verify=True, cfg=load_spec_config(cfg_root)) != 0:
+                failures.append("Expected extract --out-dir <outside-repo> --verify to pass")
+            if (ext_out / "SpecPrelude.hs").read_text(encoding="utf-8") != custom_dsl_prelude:
+                failures.append("Expected external extract to copy project SpecPrelude.hs verbatim")
 
     if failures:
         print("[spec-tool:SELFTEST-FAIL]")
@@ -5042,7 +4946,7 @@ def main(
     effective_root = default_root if default_root is not None else pathlib.Path.cwd()
     ap = argparse.ArgumentParser(description="Outliner-style Haskell Super Header tool.")
     ap.add_argument("--root", type=pathlib.Path, default=effective_root, help="Project root directory.")
-    ap.add_argument("--spec-dir", type=str, default=None, help="Relative spec headers directory (defaults to spec_headers.ini or spec_headers).")
+    ap.add_argument("--spec-dir", type=str, default=None, help="Relative spec headers directory (defaults to spec_headers).")
     ap.add_argument("--no-log", action="store_true", help="Disable writing execution output log to tmp/.")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic self-tests.")
     sub = ap.add_subparsers(dest="cmd")
@@ -5053,7 +4957,7 @@ def main(
     p_bld = sub.add_parser("build", help="Compile & link spec_headers/*.hs into a native binary.")
     p_bld.add_argument("--out", type=pathlib.Path, default=None, help="Optional output binary path.")
 
-    p_run = sub.add_parser("run", help="Run Outline.specExamples or a 1-line pure Haskell expression.")
+    p_run = sub.add_parser("run", help="Execute Main.main :: IO () or evaluate a 1-line pure Haskell expression.")
     p_run.add_argument("expr", nargs="?", default=None, help="Optional 1-line pure Haskell expression.")
     p_run.add_argument("-m", "--module", type=str, default=None, help="Restrict scope to a single spec module.")
 
@@ -5079,7 +4983,7 @@ def main(
     p_dif.add_argument("--staged", action="store_true", help="Compare staged diff only.")
     p_dif.add_argument("--json", action="store_true", help="Output JSON.")
 
-    p_anc = sub.add_parser("check-anchors", help="Verify @anchor symbol existence.")
+    p_anc = sub.add_parser("check-anchors", help="Verify SpecDerivation deliverables (TargetFile/AssetFile/MustExport/JsonSchema).")
     p_anc.add_argument("--strict", action="store_true", help="Exit 1 on any missing anchor.")
 
     p_res = sub.add_parser("resolve", help="Sync specs with source code and verify (no flags needed).")
