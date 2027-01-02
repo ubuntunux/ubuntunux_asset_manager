@@ -1,6 +1,17 @@
 #include "../common/bindless.slang"
 
-// 5-Layer Biplanar/Stochastic anti-tiling + CDLOD vertex geomorphing + Hole Mask (`Phase 7-B`).
+// True StoneAge 5-Layer Biplanar + C1 Height-Aware Stochastic Anti-Tiling Landscape Shader.
+// Layer mapping:
+//   textures_0.x = sand / shoreline
+//   textures_1.x = meadow grass
+//   textures_1.y = cracked mud / earth trail
+//   textures_1.z = stratified basalt cliff
+//   textures_1.w = alpine ridge stone
+//   surface_params_0.x = CDLOD morph factor
+//   surface_params_0.y = hole mask cutoff (0 = disabled)
+//   surface_params_0.z = world-space tile scale (default ~0.18)
+//   surface_params_1.x = sea_level_y
+
 struct VertexInput {
     [[vk::location(0)]] float3 position : POSITION;
     [[vk::location(1)]] float3 normal   : NORMAL;
@@ -18,17 +29,78 @@ struct VertexOutput {
     nointerpolation uint mat_idx : TEXCOORD5;
 };
 
-float2 stochastic_hash2(float2 p) {
-    return frac(sin(float2(dot(p, float2(127.1, 311.7)), dot(p, float2(269.5, 183.3)))) * 43758.5453);
+static const float BIPLANAR_AXIS_CUTOFF = 0.57735;
+static const float EARLY_OUT_EPS = 0.001;
+static const float STOCHASTIC_NOISE_FREQ = 0.5;
+static const float STOCHASTIC_INDEX_RANGE = 8.0;
+static const float STOCHASTIC_HEIGHT_BIAS = 1.5;
+
+float hash21(float2 p) {
+    p = frac(p * float2(127.1, 311.7));
+    p += dot(p, p + 34.23);
+    return frac(p.x * p.y);
 }
 
-float3 sample_stochastic_layer(uint tex_idx, float2 uv) {
-    float2 cell = floor(uv);
-    float2 offset = stochastic_hash2(cell);
-    float3 a = sample_bindless(tex_idx, uv).rgb;
-    float3 b = sample_bindless(tex_idx, uv + offset).rgb;
-    float blend = smoothstep(0.2, 0.8, frac(offset.x + offset.y));
-    return lerp(a, b, blend * 0.35);
+float2 hash22_offset(float cell_idx, float seed) {
+    float a = frac(sin(cell_idx * 127.1 + seed * 311.7) * 43758.5453);
+    float b = frac(sin(cell_idx * 269.5 + seed * 183.3) * 43758.5453);
+    return float2(a, b);
+}
+
+float value_noise_2d(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float4 sample_bindless_grad(uint tex_idx, float2 uv, float2 ddx_uv, float2 ddy_uv) {
+    uint safe_idx = min(tex_idx, MAX_BINDLESS_TEXTURES - 1u);
+    return g_textures[NonUniformResourceIndex(safe_idx)].SampleGrad(uv, ddx_uv, ddy_uv);
+}
+
+float4 sample_stochastic_grad(uint tex_idx, float2 uv, float2 ddx_uv, float2 ddy_uv, float seed) {
+    float2 seed_shift = float2(seed * 17.3, seed * 31.7);
+    float k = value_noise_2d(uv * STOCHASTIC_NOISE_FREQ + seed_shift) * STOCHASTIC_INDEX_RANGE;
+    float idx_f = floor(k);
+    float w = smoothstep(0.20, 0.80, k - idx_f);
+
+    if (w <= EARLY_OUT_EPS) {
+        return sample_bindless_grad(tex_idx, uv + hash22_offset(idx_f, seed), ddx_uv, ddy_uv);
+    }
+    if (w >= 1.0 - EARLY_OUT_EPS) {
+        return sample_bindless_grad(tex_idx, uv + hash22_offset(idx_f + 1.0, seed), ddx_uv, ddy_uv);
+    }
+    float4 ca = sample_bindless_grad(tex_idx, uv + hash22_offset(idx_f, seed), ddx_uv, ddy_uv);
+    float4 cb = sample_bindless_grad(tex_idx, uv + hash22_offset(idx_f + 1.0, seed), ddx_uv, ddy_uv);
+    float h_bias = (cb.a - ca.a) * (w * (1.0 - w)) * STOCHASTIC_HEIGHT_BIAS;
+    return lerp(ca, cb, saturate(w + h_bias));
+}
+
+float2 project_axis(float3 v, int axis) {
+    if (axis == 0) return v.yz;
+    if (axis == 1) return v.xz;
+    return v.xy;
+}
+
+float3 sample_biplanar_layer(
+    uint tex_idx,
+    float2 uv_ma, float2 ddx_ma, float2 ddy_ma,
+    float2 uv_me, float2 ddx_me, float2 ddy_me,
+    float2 bw,
+    float layer_tiling,
+    float seed
+) {
+    float3 c_ma = sample_stochastic_grad(tex_idx, uv_ma * layer_tiling, ddx_ma * layer_tiling, ddy_ma * layer_tiling, seed).rgb;
+    if (bw.y <= EARLY_OUT_EPS) {
+        return c_ma;
+    }
+    float3 c_me = sample_stochastic_grad(tex_idx, uv_me * layer_tiling, ddx_me * layer_tiling, ddy_me * layer_tiling, seed + 101.0).rgb;
+    return c_ma * bw.x + c_me * bw.y;
 }
 
 [shader("vertex")]
@@ -70,23 +142,71 @@ GBufferOutput fs_main(VertexOutput input) {
     }
 
     float tile_scale = max(mat.surface_params_0.z, 0.05);
-    float2 tuv = input.world_pos.xz * tile_scale;
-    float3 n = normalize(input.world_normal);
-    float slope = saturate(1.0 - n.y);
-    float height_t = saturate((input.world_pos.y + 10.0) * 0.04);
+    float sea_y = mat.surface_params_1.x;
+    float3 wp = input.world_pos;
+    float3 n_geom = normalize(input.world_normal);
+    float3 scaled_pos = wp * tile_scale;
 
-    // 5-layer blend: base(t0.x) + layer1(t1.x) + layer2(t1.y) + cliff(t1.z) + ridge(t1.w).
-    float3 l0 = sample_stochastic_layer(mat.textures_0.x, tuv);
-    float3 l1 = sample_stochastic_layer(mat.textures_1.x, tuv * 0.7);
-    float3 l2 = sample_stochastic_layer(mat.textures_1.y, tuv * 1.3);
-    float3 l3 = sample_stochastic_layer(mat.textures_1.z, input.world_pos.xy * tile_scale);
-    float3 l4 = sample_stochastic_layer(mat.textures_1.w, tuv * 0.5);
+    // Screen-space derivatives BEFORE tie-safe biplanar axis selection.
+    float3 dpdx = ddx(scaled_pos);
+    float3 dpdy = ddy(scaled_pos);
+    float3 abs_n = abs(n_geom);
+    int ma = (abs_n.x >= abs_n.y && abs_n.x >= abs_n.z) ? 0 : ((abs_n.y >= abs_n.z) ? 1 : 2);
+    int mi = (abs_n.x < abs_n.y && abs_n.x < abs_n.z) ? 0 : ((abs_n.y < abs_n.z) ? 1 : 2);
+    int me = 3 - ma - mi;
 
-    float3 low = lerp(l0, l1, smoothstep(0.15, 0.55, height_t));
-    float3 mid = lerp(low, l2, smoothstep(0.45, 0.85, height_t));
-    float3 cliff = lerp(mid, l3, smoothstep(0.25, 0.65, slope));
-    float3 albedo = lerp(cliff, l4, smoothstep(0.75, 0.98, height_t)) * mat.base_color_factor.rgb;
+    float2 uv_ma = project_axis(scaled_pos, ma);
+    float2 ddx_ma = project_axis(dpdx, ma);
+    float2 ddy_ma = project_axis(dpdy, ma);
+    float2 uv_me = project_axis(scaled_pos, me);
+    float2 ddx_me = project_axis(dpdx, me);
+    float2 ddy_me = project_axis(dpdy, me);
+
+    float2 bw = float2(
+        ma == 0 ? abs_n.x : (ma == 1 ? abs_n.y : abs_n.z),
+        me == 0 ? abs_n.x : (me == 1 ? abs_n.y : abs_n.z)
+    );
+    bw = clamp((bw - BIPLANAR_AXIS_CUTOFF) / (1.0 - BIPLANAR_AXIS_CUTOFF), 0.0, 1.0);
+    bw *= bw;
+    bw.x = max(bw.x, 1e-5);
+    bw /= (bw.x + bw.y);
+
+    float slope = saturate(1.0 - n_geom.y);
+    float h_above_sea = wp.y - sea_y;
+    float bio_n = value_noise_2d(wp.xz * 0.075) * 0.65 + value_noise_2d(wp.xz * 0.21 + float2(13.4, 7.8)) * 0.35;
+
+    float3 sand_col   = sample_biplanar_layer(mat.textures_0.x, uv_ma, ddx_ma, ddy_ma, uv_me, ddx_me, ddy_me, bw, 1.15, 11.0);
+    float3 grass_col  = sample_biplanar_layer(mat.textures_1.x, uv_ma, ddx_ma, ddy_ma, uv_me, ddx_me, ddy_me, bw, 1.05, 23.0);
+    float3 soil_col   = sample_biplanar_layer(mat.textures_1.y, uv_ma, ddx_ma, ddy_ma, uv_me, ddx_me, ddy_me, bw, 1.25, 37.0);
+    float3 cliff_col  = sample_biplanar_layer(mat.textures_1.z, uv_ma, ddx_ma, ddy_ma, uv_me, ddx_me, ddy_me, bw, 0.85, 53.0);
+    float3 ridge_col  = sample_biplanar_layer(mat.textures_1.w, uv_ma, ddx_ma, ddy_ma, uv_me, ddx_me, ddy_me, bw, 0.65, 71.0);
+
+    // Height/slope + organic mud-trail / meadow compositing.
+    float grass_w = smoothstep(0.45, 1.55, h_above_sea + (bio_n - 0.5) * 0.55);
+    float soil_w = smoothstep(0.42, 0.70, bio_n) * (1.0 - smoothstep(0.08, 0.30, slope)) * smoothstep(0.60, 1.45, h_above_sea);
+    float cliff_w = smoothstep(0.18, 0.52, slope);
+    float ridge_w = smoothstep(7.5, 15.0, h_above_sea);
+
+    float3 col = lerp(sand_col, grass_col, grass_w);
+    col = lerp(col, soil_col, soil_w * 0.82);
+    col = lerp(col, cliff_col, cliff_w);
+    col = lerp(col, ridge_col, ridge_w);
+
+    // Zero-tap world-space macro variation breaks large-scale monotony.
+    float macro_low = value_noise_2d(wp.xz * 0.035);
+    float macro_mid = value_noise_2d(wp.xz * 0.11 + float2(37.2, 91.8));
+    float macro_tint = lerp(0.90, 1.10, macro_low * 0.65 + macro_mid * 0.35);
+    float macro_rough = lerp(0.74, 0.88, macro_mid);
+    float3 albedo = col * macro_tint * mat.base_color_factor.rgb;
+
+    // Subtle procedural micro-bump normal from multi-octave grain & albedo luminance.
+    float luma = dot(albedo, float3(0.299, 0.587, 0.114));
+    float g0 = value_noise_2d(wp.xz * 2.4);
+    float gx = value_noise_2d(wp.xz * 2.4 + float2(0.08, 0.0)) - g0;
+    float gz = value_noise_2d(wp.xz * 2.4 + float2(0.0, 0.08)) - g0;
+    float bump_s = lerp(0.55, 0.25, cliff_w);
+    float3 n_bump = normalize(n_geom + float3(-gx, 0.0, -gz) * bump_s + float3(clamp(ddx(luma), -0.15, 0.15), 0.0, clamp(ddy(luma), -0.15, 0.15)) * -0.45);
 
     float2 vel = compute_ndc_velocity(input.cur_clip, input.prev_clip);
-    return pack_gbuffer(albedo, 0.0, lerp(0.88, 0.68, slope), mat.pbr_shading.y, n, n, SHADING_DEFAULT_LIT, vel);
+    return pack_gbuffer(albedo, 0.0, lerp(macro_rough, 0.68, cliff_w), mat.pbr_shading.y, n_geom, n_bump, SHADING_DEFAULT_LIT, vel);
 }

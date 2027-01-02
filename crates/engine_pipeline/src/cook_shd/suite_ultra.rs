@@ -23,6 +23,8 @@ pub struct UltraRendererExtras {
     pub gbuffer_triplanar_fs: CompiledShader,
     pub water_surface_ultra_vs: CompiledShader,
     pub water_surface_ultra_fs: CompiledShader,
+    pub ocean_projected_vs: CompiledShader,
+    pub ocean_projected_fs: CompiledShader,
     pub shadow_depth_vs: CompiledShader,
     pub shadow_depth_fs: CompiledShader,
     pub shadow_depth_skinned_vs: CompiledShader,
@@ -96,6 +98,11 @@ pub fn compile_ultra_renderer_extras(
         &common_dir,
         "slang/passes/water_surface_ultra.slang",
     )?;
+    let (ocean_projected_vs, ocean_projected_fs) = compile_pair(
+        shaders_dir,
+        &common_dir,
+        "slang/passes/ocean_projected.slang",
+    )?;
     let (shadow_depth_vs, shadow_depth_fs) =
         compile_pair(shaders_dir, &common_dir, "slang/passes/shadow_depth.slang")?;
     let (shadow_depth_skinned_vs, shadow_depth_skinned_fs) = compile_pair(
@@ -119,6 +126,8 @@ pub fn compile_ultra_renderer_extras(
         gbuffer_triplanar_fs,
         water_surface_ultra_vs,
         water_surface_ultra_fs,
+        ocean_projected_vs,
+        ocean_projected_fs,
         shadow_depth_vs,
         shadow_depth_fs,
         shadow_depth_skinned_vs,

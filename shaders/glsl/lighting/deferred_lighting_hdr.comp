@@ -26,8 +26,8 @@ const uint SHADING_FOLIAGE = 2u;
 const uint SHADING_STYLIZED_TOON = 3u;
 const uint SHADING_UNLIT = 4u;
 
-const float IBL_DIFF_SCALE = 1.45;
-const float IBL_SPEC_SCALE = 1.20;
+const float IBL_DIFF_SCALE = 0.58;
+const float IBL_SPEC_SCALE = 0.90;
 
 struct LightDataGpu {
     vec4 position_radius; // xyz = camera-relative position, w = radius
@@ -89,10 +89,12 @@ layout(set = 0, binding = 18) uniform UltraLightParams {
     vec4 style_flags;       // x=half_lambert, y=shadow_tint, z=rim_light, w=foliage_sss
     vec4 ocean_caustics;    // x=enable_caustics, y=sea_level_y, z=time_sec, w=cam_world_y
     vec4 cluster_z;         // x=near, y=far, z=max_ibl_mip, w=gi_mask
-    vec4 cam_world_pos;     // xyz=cam world pos, w=pad
+    vec4 cam_world_pos;     // xyz=cam world pos, w=cloud_coverage
     vec4 weather_params;    // x=wetness, y=rain_intensity, z=wind_strength, w=moon_phase
     vec4 ground_bounce_sky; // rgb=ground_bounce_albedo, w=eclipse_totality
 } u_up;
+
+layout(set = 0, binding = 19) uniform sampler3D u_cloud_noise_3d;
 
 const vec2 POISSON_8[8] = vec2[8](
     vec2(-0.7071,  0.7071),
@@ -119,6 +121,23 @@ float hash21(vec2 p) {
     p = fract(p * vec2(127.1, 311.7));
     p += dot(p, p + 34.23);
     return fract(p.x * p.y);
+}
+
+vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+float value_noise_2d(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
 vec2 vogel_disk(int i, int n, float phi) {
@@ -193,29 +212,41 @@ vec4 bilateral_sample_5(sampler2D tex, ivec2 px, ivec2 sz, float center_d) {
     return acc / max(w_sum, 1e-4);
 }
 
-// Procedural rain ripples on upward-facing wet surfaces.
-vec3 apply_rain_ripples(vec3 N, vec3 wp, float rain_int, float time_s) {
-    if (rain_int <= 0.02 || N.y < 0.72) {
-        return N;
+// Shared 2-layer concentric raindrop ripples in world XZ matching `ssr_trace_ultra.comp`.
+vec2 compute_rain_ripple_gradient(vec2 world_xz, float time) {
+    vec2 grad = vec2(0.0);
+    for (int layer = 0; layer < 2; ++layer) {
+        float scale = (layer == 0) ? 1.85 : 2.95;
+        vec2 uv = world_xz * scale + vec2(float(layer) * 17.3, float(layer) * 9.7);
+        vec2 cell = floor(uv);
+        vec2 local = fract(uv);
+        vec2 rnd = hash22(cell + float(layer) * 31.7);
+        float cycle = fract(time * 0.85 + rnd.x * 1.7 + rnd.y * 0.9);
+        vec2 drop_center = 0.2 + 0.6 * rnd;
+        vec2 delta = local - drop_center;
+        float dist = length(delta);
+        float ring_radius = cycle * 0.48;
+        float ring_delta = dist - ring_radius;
+        float env = exp(-ring_delta * ring_delta * 110.0) * (1.0 - cycle) * smoothstep(0.0, 0.08, cycle);
+        float wave = sin(ring_delta * 42.0) * env;
+        grad += (delta / max(dist, 0.005)) * wave;
     }
-    vec2 uv = wp.xz * 1.15;
-    vec2 cell = floor(uv);
-    vec2 local = fract(uv) - 0.5;
-    float rnd = hash21(cell);
-    float phase = fract(time_s * 1.15 + rnd);
-    vec2 c_off = (vec2(hash21(cell + 17.3), hash21(cell + 43.7)) - 0.5) * 0.4;
-    vec2 dvec = local - c_off;
-    float dist = length(dvec);
-    float wave = sin((dist - phase * 0.45) * 58.0)
-        * smoothstep(0.45, 0.0, dist)
-        * (1.0 - phase)
-        * smoothstep(0.0, 0.08, dist);
-    vec2 grad = (dist > 1e-4 ? dvec / dist : vec2(0.0)) * wave * rain_int * 0.18 * smoothstep(0.72, 0.96, N.y);
-    return normalize(vec3(N.x + grad.x, N.y, N.z + grad.y));
+    return grad;
 }
 
-float sample_csm_layer(int cascade, vec3 pos_cr, vec3 N, vec2 px) {
-    float bias_m = max(u_shd.csm_texel_sizes[cascade] * 1.35, 0.025);
+float eval_puddle_mask(vec3 wp, float sea_y, vec3 n_world, float wetness) {
+    float above_sea = smoothstep(sea_y + 0.12, sea_y + 0.75, wp.y);
+    float flat_ground = smoothstep(0.86, 0.97, n_world.y);
+    float n0 = value_noise_2d(wp.xz * 0.17);
+    float n1 = value_noise_2d(wp.xz * 0.48 + vec2(11.3, 5.7));
+    float puddle_noise = n0 * 0.68 + n1 * 0.32;
+    float thresh = mix(0.82, 0.36, wetness);
+    return smoothstep(thresh, thresh + 0.14, puddle_noise) * flat_ground * above_sea * smoothstep(0.12, 0.55, wetness);
+}
+
+float sample_csm_layer(int cascade, vec3 pos_cr, vec3 N, vec3 sun_l, vec2 px) {
+    float ndl_s = clamp(dot(N, sun_l), 0.0, 1.0);
+    float bias_m = clamp(u_shd.csm_texel_sizes[cascade] * mix(1.65, 0.45, ndl_s), 0.008, 0.12);
     vec4 sc = u_shd.csm_vp[cascade] * vec4(pos_cr + N * bias_m, 1.0);
     if (abs(sc.w) < 1e-5) return 1.0;
     vec3 ndc = sc.xyz / sc.w;
@@ -224,15 +255,15 @@ float sample_csm_layer(int cascade, vec3 pos_cr, vec3 N, vec2 px) {
         return 1.0;
     }
 
-    float z_bias = 0.0018 + float(cascade) * 0.0010;
+    float z_bias = 0.00024 + float(cascade) * 0.00014;
     float receiver_z = ndc.z - z_bias;
     float phi = ign_noise(px) * 6.2831853;
-    float filter_rad = 1.6 / 2048.0;
+    float filter_rad = 1.15 / 2048.0;
 
     if (u_shd.shadow_flags.y > 0u) {
         float blocker_sum = 0.0;
         float blocker_cnt = 0.0;
-        float search_r = 6.0 / 2048.0;
+        float search_r = 4.5 / 2048.0;
         for (int b = 0; b < 8; ++b) {
             vec2 off = vogel_disk(b, 8, phi) * search_r;
             float d = texture(u_csm_shadow, vec3(suv + off, float(cascade))).r;
@@ -243,8 +274,8 @@ float sample_csm_layer(int cascade, vec3 pos_cr, vec3 N, vec2 px) {
         }
         if (blocker_cnt > 0.0) {
             float avg_b = blocker_sum / blocker_cnt;
-            float penumbra = clamp((receiver_z - avg_b) * 18.0, 0.0, 1.0);
-            filter_rad = mix(1.2 / 2048.0, 6.5 / 2048.0, penumbra);
+            float penumbra = clamp((receiver_z - avg_b) * 14.0, 0.0, 1.0);
+            filter_rad = mix(1.05 / 2048.0, 4.2 / 2048.0, penumbra);
         }
     }
 
@@ -257,7 +288,7 @@ float sample_csm_layer(int cascade, vec3 pos_cr, vec3 N, vec2 px) {
     return vis / 16.0;
 }
 
-float eval_csm_shadow(vec3 pos_cr, vec3 N, float view_dist, vec2 px) {
+float eval_csm_shadow(vec3 pos_cr, vec3 N, vec3 sun_l, float view_dist, vec2 px) {
     uint cnt = u_shd.shadow_flags.x;
     if (cnt == 0u) return 1.0;
     int c = 0;
@@ -266,17 +297,39 @@ float eval_csm_shadow(vec3 pos_cr, vec3 N, float view_dist, vec2 px) {
             c = i + 1;
         }
     }
-    float s = sample_csm_layer(c, pos_cr, N, px);
+    float s = sample_csm_layer(c, pos_cr, N, sun_l, px);
     if (uint(c + 1) < cnt) {
         float split_far = u_shd.csm_splits[c];
         float blend_start = split_far * 0.85;
         if (view_dist > blend_start) {
-            float s2 = sample_csm_layer(c + 1, pos_cr, N, px);
+            float s2 = sample_csm_layer(c + 1, pos_cr, N, sun_l, px);
             float t = clamp((view_dist - blend_start) / max(split_far - blend_start, 0.1), 0.0, 1.0);
             s = mix(s, s2, t);
         }
     }
     return s;
+}
+
+float eval_cloud_shadow_world(vec3 wp, vec3 sun_l, float coverage, float time_s) {
+    if (coverage <= 0.02 || sun_l.y <= 0.06) return 1.0;
+    float t_cloud = 2200.0 / max(sun_l.y, 0.08);
+    vec2 proj_xz = (wp + sun_l * t_cloud).xz;
+    vec2 wind_off = vec2(time_s * 18.0, 0.0);
+    // Match StoneAge macro weather modulation + cloud_3d.dds domain.
+    vec2 wpos = (proj_xz + wind_off * 0.45) * 0.000045;
+    vec2 wf = fract(wpos);
+    wf = wf * wf * (3.0 - 2.0 * wf);
+    float m00 = hash21(floor(wpos));
+    float m10 = hash21(floor(wpos) + vec2(1.0, 0.0));
+    float m01 = hash21(floor(wpos) + vec2(0.0, 1.0));
+    float m11 = hash21(floor(wpos) + vec2(1.0, 1.0));
+    float m_val = mix(mix(m00, m10, wf.x), mix(m01, m11, wf.x), wf.y);
+    float local_cov = clamp(coverage + (m_val - 0.5) * 0.28, 0.0, 1.0);
+    vec3 uvw = vec3((proj_xz + wind_off) * 0.00018, 0.30);
+    float raw = textureLod(u_cloud_noise_3d, uvw, 0.0).r;
+    float thresh = mix(0.94, 0.44, local_cov);
+    float density = smoothstep(thresh, min(thresh + 0.18, 0.995), raw);
+    return mix(1.0, 0.62, density * smoothstep(0.08, 0.35, coverage));
 }
 
 float eval_dpsm_shadow(uint light_idx, vec3 pos_cr, vec3 light_pos, float rad, vec2 px) {
@@ -358,9 +411,9 @@ vec3 eval_brdf(
     float ndl_clamped = max(raw_ndl, 0.0);
     float ndl_diff = ndl_clamped;
     if (u_up.style_flags.x > 0.5 && (sid == SHADING_DEFAULT_LIT || sid == SHADING_FOLIAGE)) {
-        // StoneAge Half-Lambert squared wrap for soft outdoor shadow transitions.
+        // StoneAge Half-Lambert squared wrap softened to preserve crisp 3D sculpting.
         float hl = raw_ndl * 0.5 + 0.5;
-        ndl_diff = hl * hl;
+        ndl_diff = mix(ndl_clamped, hl * hl, (sid == SHADING_FOLIAGE) ? 0.55 : 0.35);
     }
     float ndv = max(dot(N, V), 1e-4);
 
@@ -437,16 +490,20 @@ void main() {
     vec3 wp = pos_cr + u_up.cam_world_pos.xyz;
     vec3 V = normalize(-pos_cr);
 
-    // Rain wetness darkens porous albedo, lowers roughness, and adds puddle ripples.
+    // Shared weather wetness & organic fBm mud puddle evaluation matching `ssr_trace_ultra.comp`.
     float wetness = clamp(u_up.weather_params.x, 0.0, 1.0);
     float rain_int = clamp(u_up.weather_params.y, 0.0, 1.0);
-    if (wetness > 0.01 && sid != SHADING_UNLIT && sid != SHADING_SUBSURFACE_FACE) {
+    float puddle = 0.0;
+    if (wetness > 0.01 && sid != SHADING_UNLIT && sid != SHADING_SUBSURFACE_FACE && sid != SHADING_FOLIAGE) {
         float up_mask = smoothstep(0.35, 0.90, N.y);
-        float puddle_n = hash21(floor(wp.xz * 0.45));
-        float puddle = smoothstep(0.45, 0.85, puddle_n + wetness * 0.45) * up_mask * wetness;
-        albedo *= mix(1.0, 0.62, wetness * (0.4 + 0.6 * up_mask) * (1.0 - metallic));
-        roughness = mix(roughness, 0.06, clamp(puddle * 0.92 + wetness * 0.35, 0.0, 0.92));
-        N = apply_rain_ripples(N, wp, rain_int * puddle, u_up.ocean_caustics.z);
+        puddle = eval_puddle_mask(wp, u_up.ocean_caustics.y, N, wetness);
+        albedo *= mix(1.0, 0.50, clamp(wetness * (0.35 + 0.65 * up_mask) + puddle * 0.32, 0.0, 1.0) * (1.0 - metallic));
+        roughness = mix(roughness, 0.03, clamp(puddle * 0.96 + wetness * 0.32, 0.0, 0.96));
+        N = normalize(mix(N, vec3(0.0, 1.0, 0.0), puddle * 0.94));
+        if (rain_int > 0.01 && puddle > 0.05) {
+            vec2 rg = compute_rain_ripple_gradient(wp.xz, u_up.ocean_caustics.z) * (rain_int * puddle * 0.16);
+            N = normalize(vec3(N.x + rg.x, N.y, N.z + rg.y));
+        }
     }
 
     vec3 bent_n = normalize(gtao.xyz * 2.0 - 1.0);
@@ -468,12 +525,15 @@ void main() {
 
     vec3 sun_l = normalize(u_lit.sun_dir_intensity.xyz);
     float day_factor = smoothstep(-0.12, 0.22, sun_l.y);
-    float csm_vis = eval_csm_shadow(pos_cr, N, view_dist, vec2(px));
+    float csm_vis = eval_csm_shadow(pos_cr, N, sun_l, view_dist, vec2(px));
     float c_vis = contact_shadow_raymarch(pos_cr, sun_l);
-    float sun_vis = min(csm_vis, c_vis);
+    float cloud_vis = eval_cloud_shadow_world(wp, sun_l, clamp(u_up.cam_world_pos.w, 0.0, 1.0), u_up.ocean_caustics.z);
+    float sun_vis = min(csm_vis, c_vis) * cloud_vis;
 
     float eclipse_dim = mix(1.0, 0.06, clamp(u_up.ground_bounce_sky.w, 0.0, 1.0));
-    vec3 sun_rad = u_lit.sun_color_exposure.rgb * u_lit.sun_dir_intensity.w * sun_vis * eclipse_dim;
+    float sun_horizon = smoothstep(-0.02, 0.14, sun_l.y);
+    float sun_phys_scale = mix(1.4, 3.05, day_factor) * sun_horizon;
+    vec3 sun_rad = u_lit.sun_color_exposure.rgb * u_lit.sun_dir_intensity.w * sun_phys_scale * sun_vis * eclipse_dim;
     vec3 color = eval_brdf(N, V, sun_l, albedo, roughness, metallic, sun_rad, sid, auto_matte_foliage);
 
     // Night-only moonlight: never inject blue moonlight fill during clear daytime.
@@ -538,24 +598,31 @@ void main() {
     vec3 env_spec = pref * (f_ibl * brdf.x + brdf.y) * ms_ibl * IBL_SPEC_SCALE * spec_ao;
 
     // Day/night minimum ambient fill + analytic 1-bounce ground GI.
-    float min_fill = mix(0.025, 0.08, day_factor);
+    float min_fill = mix(0.018, 0.035, day_factor);
     vec3 ground_albedo = (dot(u_up.ground_bounce_sky.rgb, vec3(1.0)) > 0.01)
         ? u_up.ground_bounce_sky.rgb
         : vec3(0.46, 0.42, 0.28);
     float down_w = clamp(0.5 - 0.5 * N.y, 0.0, 1.0);
     vec3 ground_bounce = ground_albedo * u_lit.sun_color_exposure.rgb * u_lit.sun_dir_intensity.w
-        * down_w * 0.22 * day_factor * eclipse_dim * albedo * (1.0 - metallic) * ao_mb;
+        * down_w * 0.11 * day_factor * eclipse_dim * albedo * (1.0 - metallic) * ao_mb;
     env_diff = max(env_diff, albedo * kd_ibl * min_fill * ao_mb) + ground_bounce;
 
-    // Cubemap zenith shadow tint keeps shaded foliage and cliff faces naturally colored.
+    // Chromatic zenith sky shadow tint (saturates & tints existing ambient without lifting shadows).
     if (u_up.style_flags.y > 0.5) {
-        vec3 zenith_col = textureLod(u_ibl_prefilter, vec3(0.0, 1.0, 0.0), 3.0).rgb;
-        vec3 tint = mix(vec3(0.035, 0.060, 0.125), clamp(zenith_col * 0.22, vec3(0.02), vec3(0.24)), day_factor);
-        env_diff += tint * albedo * (1.0 - sun_vis) * 0.55 * ao_mb;
+        float shadow_mask = clamp(1.0 - sun_vis * clamp(dot(N, sun_l), 0.0, 1.0), 0.0, 1.0);
+        vec3 zenith_sky = textureLod(u_ibl_irradiance, vec3(0.0, 1.0, 0.0), 0.0).rgb;
+        float z_luma = max(dot(zenith_sky, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+        vec3 z_hue = clamp(zenith_sky / z_luma, vec3(0.68), vec3(1.50));
+        float d_luma = dot(env_diff, vec3(0.2126, 0.7152, 0.0722));
+        vec3 sat_diff = max(vec3(0.0), vec3(d_luma) + (env_diff - vec3(d_luma)) * (1.0 + 0.45 * shadow_mask));
+        env_diff = mix(env_diff, sat_diff * mix(vec3(1.0), z_hue, 0.42), shadow_mask * 0.65);
     }
 
-    // Temporal SSR & 1-bounce SSGI.
-    env_spec = mix(env_spec, ssr.rgb, clamp(ssr.a * u_lit.gi_flags.y, 0.0, 1.0));
+    // Temporal SSR & 1-bounce SSGI (Fresnel-weighted mirror reflections on wet puddles).
+    vec3 ssr_col = ssr.rgb / max(ssr.a, 0.001);
+    float ssr_w = clamp(ssr.a * u_lit.gi_flags.y, 0.0, 1.0);
+    vec3 ssr_puddle = mix(env_spec, ssr_col * (f_ibl * brdf.x + brdf.y) * ms_ibl * 1.55 * spec_ao, ssr_w);
+    env_spec = mix(mix(env_spec, ssr.rgb, ssr_w), ssr_puddle, puddle);
     vec3 bounce = ssgi.rgb * albedo * clamp(u_lit.gi_flags.z, 0.0, 1.0) * 1.35 * ao_mb;
 
     float ibl_eclipse = mix(1.0, 0.18, clamp(u_up.ground_bounce_sky.w, 0.0, 1.0));
@@ -567,13 +634,6 @@ void main() {
         float rim = pow(clamp(1.0 - ndv, 0.0, 1.0), 3.2) * max(dot(N, sun_l) * 0.5 + 0.5, 0.18);
         vec3 rim_col = mix(u_lit.moon_color_ibl.rgb * 1.5, u_lit.sun_color_exposure.rgb, day_factor);
         color += rim_col * rim * (sid == SHADING_SUBSURFACE_FACE ? 0.42 : 0.22) * eclipse_dim;
-    }
-
-    // Underwater Ocean Caustics below `sea_level_y`.
-    if (u_up.ocean_caustics.x > 0.5 && wp.y < u_up.ocean_caustics.y) {
-        float wdepth = u_up.ocean_caustics.y - wp.y;
-        float caust = eval_caustics(wp, u_up.ocean_caustics.z) * exp(-wdepth * 0.28) * max(sun_vis, 0.25);
-        color += vec3(0.32, 0.85, 0.92) * albedo * caust * u_lit.sun_dir_intensity.w * 1.35 * eclipse_dim;
     }
 
     if (sid == SHADING_STYLIZED_TOON) {

@@ -1,20 +1,99 @@
 #version 450
 
-// Dynamic Atmosphere Sky Cubemap Probe generator (`64x64x6` RGBA16F).
-// Renders Bruneton sky + multi-scattering tint into the IBL environment cube so
-// specular reflections and diffuse irradiance dynamically follow Time-Of-Day.
+// Dynamic Atmosphere Sky Cubemap Probe generator (`128x128x6` RGBA16F).
+// Renders exact Bruneton sky + multi-scattering + 8-step volumetric clouds + weather/eclipse
+// dimming + tinted ground bounce hemisphere so specular/diffuse IBL match the visible sky.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(push_constant) uniform SkyCubePc {
-    vec4 sun_dir_intensity;   // xyz=toward sun, w=intensity
-    vec4 moon_dir_intensity;  // xyz=toward moon, w=intensity
-} pc; // 32B
+    vec4 sun_dir_intensity;     // xyz=toward sun, w=intensity
+    vec4 moon_dir_intensity;    // xyz=toward moon, w=intensity
+    vec4 weather_cloud_eclipse; // x=cloud_coverage, y=rain_intensity, z=eclipse_totality, w=time_sec
+    vec4 ground_bounce_wind;    // rgb=ground_bounce_albedo, w=wind_speed
+} pc; // 64B <= 128B
 
 layout(set = 0, binding = 0) uniform sampler2D u_transmittance_lut;
 layout(set = 0, binding = 1) uniform sampler2D u_irradiance_lut;
 layout(set = 0, binding = 2) uniform sampler3D u_scattering_lut;
 layout(set = 0, binding = 3) uniform sampler2D u_multiscatter_lut;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2DArray u_env_cube;
+layout(set = 0, binding = 5) uniform sampler3D u_cloud_noise_3d;
+
+const float PI = 3.14159265359;
+const int ATMO_TRANS_W = 256;
+const int ATMO_TRANS_H = 64;
+const int ATMO_SCAT_R = 32;
+const int ATMO_SCAT_MU = 128;
+const int ATMO_SCAT_MU_S = 32;
+const int ATMO_SCAT_NU = 8;
+const int ATMO_IRR_W = 64;
+const int ATMO_IRR_H = 16;
+const float ATMO_BOTTOM_R = 6361.0;
+const float ATMO_TOP_R = 6420.0;
+const float ATMO_MU_S_MIN = -0.50000006;
+
+float safe_sqrt(float a) { return sqrt(max(a, 0.0)); }
+float atmo_unit_to_uv(float x, int sz) { return 0.5 / float(sz) + x * (1.0 - 1.0 / float(sz)); }
+float dist_to_top_atmo(float r, float mu) {
+    return max(-r * mu + safe_sqrt(r * r * (mu * mu - 1.0) + ATMO_TOP_R * ATMO_TOP_R), 0.0);
+}
+
+vec3 sample_bruneton_transmittance(float r, float mu) {
+    float H = sqrt(ATMO_TOP_R * ATMO_TOP_R - ATMO_BOTTOM_R * ATMO_BOTTOM_R);
+    float rho = safe_sqrt(r * r - ATMO_BOTTOM_R * ATMO_BOTTOM_R);
+    float d = dist_to_top_atmo(r, mu);
+    float d_min = ATMO_TOP_R - r;
+    float d_max = rho + H;
+    vec2 uv = vec2(
+        atmo_unit_to_uv((d - d_min) / max(d_max - d_min, 1e-5), ATMO_TRANS_W),
+        atmo_unit_to_uv(rho / H, ATMO_TRANS_H)
+    );
+    return textureLod(u_transmittance_lut, uv, 0.0).rgb;
+}
+
+vec3 sample_bruneton_irradiance(float r, float mu_s) {
+    float x_r = (r - ATMO_BOTTOM_R) / (ATMO_TOP_R - ATMO_BOTTOM_R);
+    float x_mu_s = mu_s * 0.5 + 0.5;
+    return textureLod(u_irradiance_lut, vec2(atmo_unit_to_uv(x_mu_s, ATMO_IRR_W), atmo_unit_to_uv(x_r, ATMO_IRR_H)), 0.0).rgb;
+}
+
+vec4 sample_bruneton_scattering(float r, float mu, float mu_s, float nu) {
+    float H = sqrt(ATMO_TOP_R * ATMO_TOP_R - ATMO_BOTTOM_R * ATMO_BOTTOM_R);
+    float rho = safe_sqrt(r * r - ATMO_BOTTOM_R * ATMO_BOTTOM_R);
+    float u_r = atmo_unit_to_uv(rho / H, ATMO_SCAT_R);
+    float r_mu = r * mu;
+    float disc = r_mu * r_mu - r * r + ATMO_BOTTOM_R * ATMO_BOTTOM_R;
+    bool hits_ground = (mu < 0.0) && (disc >= 0.0);
+    float u_mu;
+    if (hits_ground) {
+        float d = -r_mu - safe_sqrt(disc);
+        float d_min = r - ATMO_BOTTOM_R;
+        float d_max = rho;
+        u_mu = 0.5 - 0.5 * atmo_unit_to_uv((d_max == d_min) ? 0.0 : (d - d_min) / (d_max - d_min), ATMO_SCAT_MU / 2);
+    } else {
+        float d = -r_mu + safe_sqrt(disc + H * H);
+        float d_min = ATMO_TOP_R - r;
+        float d_max = rho + H;
+        u_mu = 0.5 + 0.5 * atmo_unit_to_uv((d - d_min) / max(d_max - d_min, 1e-5), ATMO_SCAT_MU / 2);
+    }
+    float d_s = dist_to_top_atmo(ATMO_BOTTOM_R, mu_s);
+    float d_s_min = ATMO_TOP_R - ATMO_BOTTOM_R;
+    float d_s_max = H;
+    float a = (d_s - d_s_min) / (d_s_max - d_s_min);
+    float A = -2.0 * ATMO_MU_S_MIN * ATMO_BOTTOM_R / (d_s_max - d_s_min);
+    float u_mu_s = atmo_unit_to_uv(max(1.0 - a / A, 0.0) / (1.0 + a), ATMO_SCAT_MU_S);
+    float u_nu = clamp((nu + 1.0) * 0.5, 0.0, 1.0);
+    float tex_coord_x = u_nu * float(ATMO_SCAT_NU - 1);
+    float tex_x = floor(tex_coord_x);
+    float t_lerp = tex_coord_x - tex_x;
+    vec3 uvw0 = vec3((tex_x + u_mu_s) / float(ATMO_SCAT_NU), u_mu, u_r);
+    vec3 uvw1 = vec3((min(tex_x + 1.0, float(ATMO_SCAT_NU - 1)) + u_mu_s) / float(ATMO_SCAT_NU), u_mu, u_r);
+    return mix(textureLod(u_scattering_lut, uvw0, 0.0), textureLod(u_scattering_lut, uvw1, 0.0), t_lerp);
+}
+
+float rayleigh_phase(float nu) {
+    return (3.0 / (16.0 * PI)) * (1.0 + nu * nu);
+}
 
 vec3 face_uv_to_dir(uint face, vec2 uv) {
     // Matches CubeImage::upload_procedural_sky orientation (Vulkan cubemap convention).
@@ -40,32 +119,74 @@ void main() {
 
     float mu_v = clamp(dir.y, -1.0, 1.0);
     float mu_s = clamp(sun_d.y, -1.0, 1.0);
+    float cos_sun = dot(dir, sun_d);
+    float coverage = clamp(pc.weather_cloud_eclipse.x, 0.0, 1.0);
+    float rain_int = clamp(pc.weather_cloud_eclipse.y, 0.0, 1.0);
+    float tot_eff = clamp(pc.weather_cloud_eclipse.z, 0.0, 1.0);
+    float time_s = pc.weather_cloud_eclipse.w;
+    float wind_spd = max(pc.ground_bounce_wind.w, 0.15);
+    float eclipse_dim = mix(1.0, 0.08, tot_eff);
 
-    vec4 sc = texture(u_scattering_lut, vec3(mu_v * 0.5 + 0.5, mu_s * 0.5 + 0.5, 0.08));
-    vec3 t_sun = texture(u_transmittance_lut, vec2(mu_s * 0.5 + 0.5, 0.08)).rgb;
-    vec3 irr = texture(u_irradiance_lut, vec2(mu_s * 0.5 + 0.5, 0.08)).rgb;
-    vec3 ms = texture(u_multiscatter_lut, vec2(mu_s * 0.5 + 0.5, clamp(mu_v * 0.5 + 0.5, 0.02, 0.98))).rgb;
+    const float R_OBS = ATMO_BOTTOM_R + 0.05;
+    vec4 sc = sample_bruneton_scattering(R_OBS, mu_v, mu_s, cos_sun);
+    vec3 t_sun = sample_bruneton_transmittance(R_OBS, max(mu_s, 0.0));
+    vec3 irr = sample_bruneton_irradiance(R_OBS, mu_s);
+    vec3 ms = textureLod(u_multiscatter_lut, vec2(mu_s * 0.5 + 0.5, clamp(mu_v * 0.5 + 0.5, 0.02, 0.98)), 0.0).rgb;
 
     float day_f = smoothstep(-0.14, 0.25, mu_s);
     float twi_f = exp(-pow((mu_s - 0.04) / 0.14, 2.0));
-    float hor_f = pow(1.0 - abs(mu_v), 3.0);
+    float hor_f = pow(1.0 - abs(mu_v), 3.2);
 
-    vec3 day_col = mix(vec3(0.32, 0.62, 0.98), vec3(0.06, 0.24, 0.85), clamp(mu_v * 1.4, 0.0, 1.0));
-    vec3 twi_col = mix(vec3(1.25, 0.30, 0.10), vec3(0.18, 0.09, 0.38), clamp(mu_v * 1.5, 0.0, 1.0));
-    vec3 night_col = mix(vec3(0.022, 0.036, 0.088), vec3(0.006, 0.012, 0.032), clamp(mu_v * 1.6, 0.0, 1.0));
+    vec3 day_col = mix(vec3(0.28, 0.58, 1.06), vec3(0.025, 0.15, 0.88), clamp(pow(max(mu_v, 0.0), 0.68) * 1.25, 0.0, 1.0));
+    vec3 twi_col = mix(vec3(1.35, 0.28, 0.08), vec3(0.18, 0.08, 0.38), clamp(mu_v * 1.6, 0.0, 1.0));
+    vec3 night_col = mix(vec3(0.008, 0.015, 0.048), vec3(0.001, 0.004, 0.016), clamp(mu_v * 1.8, 0.0, 1.0));
 
-    vec3 sky = mix(night_col, day_col, day_f);
-    sky = mix(sky, twi_col, twi_f * (0.65 + 0.35 * hor_f));
-    sky += sc.rgb * 0.85 + ms * 0.42 + irr * 0.08 * hor_f;
+    vec3 bruneton_sky = max(sc.rgb * rayleigh_phase(cos_sun) * 3.2, vec3(0.0));
+    vec3 sky = mix(night_col, mix(day_col, bruneton_sky, 0.36), day_f);
+    sky = mix(sky, twi_col, twi_f * (0.68 + 0.32 * hor_f));
+    sky = mix(sky, mix(night_col * 1.2, twi_col * 0.20, hor_f), tot_eff * 0.96);
+    sky += irr * 0.12 * hor_f * eclipse_dim * day_f + ms * 0.15 * day_f * eclipse_dim;
 
-    float cos_sun = max(dot(dir, sun_d), 0.0);
-    sky += t_sun * pow(cos_sun, 32.0) * 1.4 * pc.sun_dir_intensity.w * smoothstep(-0.08, 0.08, mu_s);
-    float cos_moon = max(dot(dir, moon_d), 0.0);
-    sky += vec3(0.65, 0.78, 1.0) * pow(cos_moon, 48.0) * 0.45 * pc.moon_dir_intensity.w * (1.0 - day_f);
+    // 8-step volumetric cloud layer for coherent sky reflections on metals & water.
+    if (mu_v > 0.03 && coverage > 0.02) {
+        float t0 = 2200.0 / mu_v;
+        float t1 = 4000.0 / mu_v;
+        float span = min(t1 - t0, 12000.0);
+        float dt = span / 8.0;
+        float trans = 1.0;
+        vec3 c_scat = vec3(0.0);
+        vec3 c_sun = mix(vec3(0.03, 0.05, 0.10), vec3(3.0, 2.92, 2.78), day_f) * mix(1.0, 0.42, rain_int) * eclipse_dim;
+        vec3 c_amb = mix(vec3(0.01, 0.02, 0.04), max(irr * 0.52, vec3(0.46, 0.62, 0.92)), day_f) * mix(1.0, 0.58, rain_int);
+        vec3 c_amb_bot = c_amb * mix(vec3(0.56, 0.64, 0.78), vec3(0.32, 0.36, 0.44), rain_int);
+        for (int i = 0; i < 8; ++i) {
+            float t = t0 + (float(i) + 0.5) * dt;
+            vec3 p = dir * t;
+            float hr = clamp((p.y - 2200.0) / 1800.0, 0.0, 1.0);
+            float prof = smoothstep(0.0, 0.14, hr) * smoothstep(1.0, mix(0.38, 0.64, coverage), hr);
+            vec3 uvw = vec3(p.xz + vec2(time_s * 18.0 * wind_spd, 0.0), p.y - 2200.0) * vec3(0.00014, 0.00014, 0.00028);
+            float raw = textureLod(u_cloud_noise_3d, uvw, 0.0).r;
+            float thresh = mix(0.95, 0.44, coverage);
+            float dens = smoothstep(thresh, min(thresh + 0.18, 0.995), raw) * prof;
+            if (dens > 0.01) {
+                float step_t = exp(-pow(dens, 1.20) * mix(0.0032, 0.0046, rain_int) * dt);
+                c_scat += trans * mix(c_amb_bot, c_sun * 0.68 + c_amb, hr) * (1.0 - step_t);
+                trans *= step_t;
+            }
+        }
+        float hfade = smoothstep(0.03, 0.18, mu_v);
+        sky = sky * mix(1.0, trans, hfade) + c_scat * hfade;
+    }
+
+    float c_sun = max(cos_sun, 0.0);
+    sky += t_sun * pow(c_sun, 48.0) * 1.45 * pc.sun_dir_intensity.w * smoothstep(-0.08, 0.08, mu_s) * eclipse_dim;
+    float c_moon = max(dot(dir, moon_d), 0.0);
+    sky += vec3(0.65, 0.78, 1.0) * pow(c_moon, 48.0) * 0.45 * pc.moon_dir_intensity.w * (1.0 - day_f);
 
     if (mu_v < 0.0) {
-        // Warm bounced ground hemisphere so metallic spheres look grounded.
-        vec3 ground = mix(vec3(0.05, 0.055, 0.07), vec3(0.24, 0.21, 0.16), day_f);
+        vec3 gb = (dot(pc.ground_bounce_wind.rgb, vec3(1.0)) > 0.01)
+            ? pc.ground_bounce_wind.rgb
+            : vec3(0.46, 0.42, 0.28);
+        vec3 ground = mix(vec3(0.04, 0.045, 0.065), gb * 0.55, day_f) * eclipse_dim * mix(1.0, 0.55, rain_int);
         sky = mix(sky * 0.6, ground, smoothstep(0.0, -0.35, mu_v));
     }
 

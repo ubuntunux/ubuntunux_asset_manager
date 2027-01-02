@@ -18,7 +18,8 @@ layout(push_constant) uniform FroxelInjectPc {
     float time_sec;
     float height_falloff;
     float far_m;
-} pc; // 64B <= 128B
+    vec4 cam_world_pos_sea_y; // xyz=cam_world_pos, w=sea_level_y
+} pc; // 80B <= 128B
 
 layout(set = 0, binding = 0, std430) readonly buffer FogLights {
     FogLightGpu lights[];
@@ -101,18 +102,19 @@ void main() {
     vec3 ray = normalize(ray_h.xyz / max(abs(ray_h.w), 1e-5));
     vec3 pos_cr = ray * dist_m;
 
-    // StoneAge height fog formula: (0.0024 * exp(-0.042 * h) + 0.00028) * fog_intensity * mist_noise.
-    float h = max(pos_cr.y + 4.0, 0.0);
+    // StoneAge height fog anchored to true world altitude above sea level.
+    vec3 wp = pos_cr + pc.cam_world_pos_sea_y.xyz;
+    float h = max((wp.y - pc.cam_world_pos_sea_y.w) + 2.0, 0.0);
     float falloff = max(pc.height_falloff > 0.001 ? pc.height_falloff * 0.042 : 0.042, 0.015);
-    vec3 n_uvw = pos_cr * 0.022 + vec3(pc.time_sec * 0.028, 0.0, pc.time_sec * 0.014);
+    vec3 n_uvw = wp * 0.022 + vec3(pc.time_sec * 0.028, 0.0, pc.time_sec * 0.014);
     float mist_noise = mix(0.72, 1.28, texture(u_cloud_noise, n_uvw).r);
-    float fog_intensity = max(pc.sun_dir_density.w / 0.0020, 0.0) * 0.55;
+    float fog_intensity = max(pc.sun_dir_density.w / 0.0020, 0.0) * 0.45;
     float weather_boost = 1.0;
-    float near_fade = smoothstep(0.5, 4.5, dist_m);
-    float density = (0.0024 * exp(-falloff * h) + 0.00028) * fog_intensity * weather_boost * mist_noise * near_fade;
+    float near_fade = smoothstep(2.0, 12.0, dist_m);
+    float density = (0.0022 * exp(-falloff * h) + 0.00020) * fog_intensity * weather_boost * mist_noise * near_fade;
 
     vec3 sun_d = normalize(pc.sun_dir_density.xyz);
-    float sun_vis = froxel_csm_vis(pos_cr, dist_m) * eval_cloud_shadow(pos_cr, sun_d);
+    float sun_vis = froxel_csm_vis(pos_cr, dist_m) * eval_cloud_shadow(wp, sun_d);
     float g = (abs(pc.sun_color_g.w) > 0.05) ? clamp(pc.sun_color_g.w, -0.85, 0.85) : 0.65;
     float cos_s = dot(ray, sun_d);
     // StoneAge dual-lobe Henyey-Greenstein (-0.18 back / +0.65 forward, mix 0.72).

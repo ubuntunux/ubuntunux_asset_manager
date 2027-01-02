@@ -16,7 +16,8 @@ layout(push_constant) uniform CelestialEnvPc {
     vec4 fog_tint_start;           // rgb=fog_tint, w=fog_start_distance
     vec4 weather_wind;             // x=wetness, y=rain_intensity, z=wind_dir_x, w=wind_dir_y
     vec4 ground_bounce_flags;      // rgb=ground_bounce_albedo, w=wind_speed
-} pc; // 64B <= 128B
+    vec4 cam_world_pos_sea_y;      // xyz=cam_world_pos, w=sea_level_y
+} pc; // 80B <= 128B
 
 layout(set = 0, binding = 0) uniform SkyCompositeUniform {
     mat4 inv_view_proj_cam_rel;
@@ -156,30 +157,103 @@ void build_basis(vec3 forward, out vec3 right, out vec3 up) {
     up = cross(forward, right);
 }
 
-float sample_cloud_density(vec3 p, float h_ratio, float coverage, float time_s, vec2 wind_dir, float wind_spd) {
-    float bottom = smoothstep(0.0, 0.22, h_ratio);
-    float top = smoothstep(1.0, 0.48, h_ratio);
-    float profile = bottom * top;
-    if (profile <= 0.002) return 0.0;
+float ign_noise(vec2 px) {
+    return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+}
 
-    float spd = max(wind_spd, 0.15);
-    vec3 wind_off = vec3(wind_dir.x * time_s * 0.016 * spd, 0.0, wind_dir.y * time_s * 0.016 * spd);
-    vec3 uvw_macro = vec3(p.xz * 0.00016, h_ratio * 0.45) + wind_off;
-    vec4 n = texture(u_cloud_noise_3d, uvw_macro);
-    // Measured StoneAge cloud_3d.dds range: min=0.27, med=0.67, p90=0.80, max=0.995.
-    // Keep clear Forest blue sky dominant with sculpted fluffy white cumulus puffs.
-    float thresh = mix(0.86, 0.62, clamp(coverage, 0.0, 1.0));
-    float base = smoothstep(thresh, thresh + 0.16, n.r) * profile;
-    if (base <= 0.002) return 0.0;
+float value_noise_2d(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
 
-    vec3 uvw_det = uvw_macro * 2.8 + vec3(0.0, -time_s * 0.007 * spd, 0.0);
-    float det = texture(u_cloud_noise_3d, uvw_det).g;
-    return clamp(base - det * 0.38 * (1.0 - base), 0.0, 1.0);
+// Ray-sphere intersection for sphere centered at origin (km). Returns vec2(-1.0) on miss.
+vec2 intersect_sphere(vec3 ro, vec3 rd, float radius) {
+    float b = dot(ro, rd);
+    float c = dot(ro, ro) - radius * radius;
+    float disc = b * b - c;
+    if (disc < 0.0) return vec2(-1.0);
+    float s = sqrt(disc);
+    return vec2(-b - s, -b + s);
+}
+
+// StoneAge asymmetric cumulus height profile (flat base, tapered billowy domes).
+float cloud_height_profile(float h_ratio, float coverage) {
+    float bottom_round = smoothstep(0.0, 0.14, h_ratio);
+    float top_taper_start = mix(0.38, 0.64, clamp(coverage, 0.0, 1.0));
+    float top_taper = smoothstep(1.0, top_taper_start, h_ratio);
+    return bottom_round * top_taper;
+}
+
+// StoneAge 22km macro weather modulation breaks 3D tiling across the sky dome.
+float compute_local_coverage(vec2 pos_xz_m, vec2 wind_offset_xz_m, float cov_param) {
+    vec2 wp = (pos_xz_m + wind_offset_xz_m * 0.45) * 0.000045;
+    float macro_w = value_noise_2d(wp) * 0.65 + value_noise_2d(wp * 2.13 + vec2(17.4, 9.2)) * 0.35;
+    float cov_env = smoothstep(0.02, 0.20, cov_param) * (1.0 - smoothstep(0.82, 0.98, cov_param));
+    return clamp(cov_param + (macro_w - 0.5) * 0.28 * cov_env, 0.0, 1.0);
+}
+
+float eval_cloud_phase(float cos_t, float g_fwd, float g_back) {
+    float fwd = hg_phase(cos_t, g_fwd);
+    float bck = hg_phase(cos_t, g_back);
+    return min(mix(fwd, bck, 0.28) * 4.0 * PI, 5.5);
+}
+
+float sample_cloud_density(
+    vec3 pos_m,
+    float rel_alt_m,
+    float h_ratio,
+    float local_cov,
+    float cov_param,
+    float rain_int,
+    float time_s,
+    vec2 wind_dir,
+    vec2 wind_offset_xz_m,
+    bool sample_detail
+) {
+    if (cov_param <= 0.001) return 0.0;
+    float profile = cloud_height_profile(h_ratio, local_cov);
+    if (profile <= 0.001) return 0.0;
+
+    // Altitude-dependent wind shear tilts cumulus towers naturally with wind.
+    vec2 sheared_xz = pos_m.xz + wind_dir * (rel_alt_m * 0.22);
+    vec3 uvw_macro = vec3(sheared_xz + wind_offset_xz_m, rel_alt_m) * vec3(0.00014, 0.00014, 0.00028);
+    float raw_cloud = textureLod(u_cloud_noise_3d, uvw_macro, 0.0).r;
+
+    // Calibrated for cloud_3d.dds (median ~0.67, p90 ~0.80):
+    // coverage=0.58 yields distinct isolated fair-weather cumulus (~35-42% sky cover);
+    // coverage=0.87+ yields full overcast storm deck.
+    float thresh = mix(0.95, 0.44, local_cov);
+    float base_cloud = smoothstep(thresh, min(thresh + 0.18, 0.995), raw_cloud) * profile;
+    base_cloud *= smoothstep(0.0, 0.06, cov_param);
+    if (base_cloud <= 0.002) return 0.0;
+    if (!sample_detail) return base_cloud * 0.80;
+
+    // Dual-octave high-frequency cauliflower erosion from packed noise_3d.dds (.g channel).
+    vec3 det_uvw = vec3(sheared_xz + wind_offset_xz_m * 1.15, rel_alt_m - time_s * 10.0) * 0.00058;
+    float d0 = textureLod(u_cloud_noise_3d, det_uvw, 0.0).g;
+    float d1 = textureLod(u_cloud_noise_3d, det_uvw * 2.17 + vec3(0.37, 0.71, 0.19), 0.0).g;
+    float detail_raw = d0 * 0.68 + d1 * 0.32;
+    float detail_fbm = clamp((detail_raw - 0.24) / 0.54, 0.0, 1.0);
+    float detail_mod = mix(detail_fbm, 1.0 - detail_fbm, clamp(h_ratio * 1.25, 0.0, 1.0));
+
+    float erosion_strength = mix(0.46, 0.30, rain_int);
+    float omb = 1.0 - base_cloud;
+    float omb_pow = mix(omb, sqrt(omb), 0.30);
+    float erosion = detail_mod * erosion_strength * omb_pow;
+    return clamp((base_cloud - erosion) / max(1.0 - erosion, 0.1), 0.0, 1.0);
 }
 
 vec4 raymarch_volumetric_clouds(
     vec3 dir,
     vec3 sun_d,
+    vec3 sky_irr,
+    vec3 t_sun,
     float coverage,
     float day_f,
     float twi_f,
@@ -187,55 +261,87 @@ vec4 raymarch_volumetric_clouds(
     float eclipse_dim,
     float rain_int,
     vec2 wind_dir,
-    float wind_spd
+    float wind_spd,
+    vec2 px
 ) {
-    if (dir.y <= 0.025 || coverage <= 0.01) {
+    if (dir.y <= 0.015 || coverage <= 0.01) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
-    // StoneAge Ultra cloud shell altitude: 2200..4000m.
-    const float BASE_ALT = 2200.0;
-    const float TOP_ALT = 4000.0;
-    float t0 = BASE_ALT / dir.y;
-    float t1 = TOP_ALT / dir.y;
-    float span = min(t1 - t0, 14000.0);
-    const int STEPS = 20;
-    float dt = span / float(STEPS);
+    // Curved-Earth cloud shell: 2200..4000m (2.2..4.0km above Earth radius).
+    const float BASE_ALT_M = 2200.0;
+    const float TOP_ALT_M = 4000.0;
+    const float R_INNER_KM = ATMO_BOTTOM_R + BASE_ALT_M * 0.001;
+    const float R_OUTER_KM = ATMO_BOTTOM_R + TOP_ALT_M * 0.001;
+    float cam_alt_km = max(pc.cam_world_pos_sea_y.y, 0.0) * 0.001;
+    vec3 ro_km = vec3(0.0, ATMO_BOTTOM_R + cam_alt_km, 0.0);
+
+    vec2 hit_in = intersect_sphere(ro_km, dir, R_INNER_KM);
+    vec2 hit_out = intersect_sphere(ro_km, dir, R_OUTER_KM);
+    float t0_km = max(hit_in.y, 0.0);
+    float t1_km = hit_out.y;
+    if (t1_km <= t0_km) return vec4(0.0, 0.0, 0.0, 1.0);
+    float span_km = min(t1_km - t0_km, 28.0);
+
+    const int STEPS = 32;
+    float dt_km = span_km / float(STEPS);
+    float jitter = ign_noise(px);
+    float spd = max(wind_spd, 0.15);
+    vec2 wind_off_m = wind_dir * (time_s * 18.0 * spd);
 
     float cos_s = dot(dir, sun_d);
-    float phase = min(mix(hg_phase(cos_s, 0.68), hg_phase(cos_s, -0.22), 0.28) * 12.56637, 4.2);
-    vec3 sun_col = mix(vec3(0.035, 0.055, 0.12), vec3(1.85, 1.78, 1.66), day_f);
-    sun_col = mix(sun_col, vec3(1.75, 0.68, 0.30), twi_f * 0.78);
-    sun_col *= mix(1.0, 0.42, rain_int) * eclipse_dim;
-    vec3 amb_col = mix(vec3(0.010, 0.018, 0.042), vec3(0.32, 0.48, 0.80), day_f);
-    amb_col = mix(amb_col, vec3(0.38, 0.22, 0.32), twi_f * 0.65);
-    amb_col *= mix(1.0, 0.62, rain_int) * mix(1.0, 0.14, 1.0 - eclipse_dim);
+    float phase = eval_cloud_phase(cos_s, 0.72, -0.22);
 
+    vec3 sun_base = mix(vec3(0.035, 0.055, 0.12), max(t_sun * 3.35, vec3(3.0, 2.92, 2.78)), day_f);
+    sun_base = mix(sun_base, vec3(1.85, 0.72, 0.32), twi_f * 0.78);
+    sun_base *= mix(1.0, 0.42, rain_int) * eclipse_dim;
+
+    vec3 sky_amb_top = mix(vec3(0.015, 0.025, 0.055), max(sky_irr * 0.52, vec3(0.46, 0.62, 0.92)), day_f);
+    sky_amb_top = mix(sky_amb_top, vec3(0.40, 0.24, 0.34), twi_f * 0.65);
+    sky_amb_top *= mix(1.0, 0.58, rain_int) * mix(1.0, 0.16, 1.0 - eclipse_dim);
+    vec3 sky_amb_bot = sky_amb_top * mix(vec3(0.56, 0.64, 0.78), vec3(0.32, 0.36, 0.44), rain_int);
+
+    const float LIGHT_STEPS_M[5] = float[5](60.0, 140.0, 260.0, 440.0, 720.0);
     float trans = 1.0;
     vec3 scat = vec3(0.0);
+    float sigma_t = mix(0.0032, 0.0046, rain_int);
+
     for (int i = 0; i < STEPS; ++i) {
-        float t = t0 + (float(i) + 0.5) * dt;
-        vec3 p = dir * t;
-        float h_r = clamp((p.y - BASE_ALT) / (TOP_ALT - BASE_ALT), 0.0, 1.0);
-        float dens = sample_cloud_density(p, h_r, coverage, time_s, wind_dir, wind_spd);
+        float t_km = t0_km + (float(i) + jitter) * dt_km;
+        vec3 p_km = ro_km + dir * t_km;
+        float rel_alt_m = (length(p_km) - R_INNER_KM) * 1000.0;
+        float h_r = clamp(rel_alt_m / (TOP_ALT_M - BASE_ALT_M), 0.0, 1.0);
+        vec3 pos_m = pc.cam_world_pos_sea_y.xyz + dir * (t_km * 1000.0);
+        float local_cov = compute_local_coverage(pos_m.xz, wind_off_m, coverage);
+
+        float dens = sample_cloud_density(
+            pos_m, rel_alt_m, h_r, local_cov, coverage, rain_int, time_s, wind_dir, wind_off_m, true
+        );
         if (dens > 0.002) {
             float od_sun = 0.0;
-            for (int l = 1; l <= 4; ++l) {
-                vec3 lp = p + sun_d * (float(l) * 260.0);
-                float lh = clamp((lp.y - BASE_ALT) / (TOP_ALT - BASE_ALT), 0.0, 1.0);
-                od_sun += sample_cloud_density(lp, lh, coverage, time_s, wind_dir, wind_spd) * 0.45;
+            for (int l = 0; l < 5; ++l) {
+                float ls_m = LIGHT_STEPS_M[l];
+                vec3 lp_m = pos_m + sun_d * ls_m;
+                float l_alt_m = rel_alt_m + sun_d.y * ls_m;
+                float lh = clamp(l_alt_m / (TOP_ALT_M - BASE_ALT_M), 0.0, 1.0);
+                if (lh > 0.0 && lh < 1.0) {
+                    od_sun += sample_cloud_density(
+                        lp_m, l_alt_m, lh, local_cov, coverage, rain_int, time_s, wind_dir, wind_off_m, (l < 2)
+                    ) * (ls_m * 0.0042);
+                }
             }
-            float beer = exp(-od_sun * 1.45);
-            float powder = 1.0 - exp(-od_sun * 2.8);
-            float light_e = mix(beer, beer * powder * 2.0, 0.45);
-            vec3 local_l = sun_col * light_e * phase * 0.72 + amb_col * (0.4 + 0.6 * h_r);
-            float step_ext = dens * mix(0.055, 0.11, rain_int);
-            float step_t = exp(-step_ext * 8.5);
+            float beer = exp(-od_sun * 1.35);
+            float powder = 1.0 - exp(-od_sun * 2.6);
+            float ms_energy = beer * mix(1.0, powder * 1.85, 0.35) + exp(-od_sun * 0.35) * 0.22;
+            vec3 amb = mix(sky_amb_bot, sky_amb_top, smoothstep(0.05, 0.90, h_r));
+            vec3 local_l = sun_base * ms_energy * phase * 0.68 + amb;
+
+            float step_t = exp(-pow(dens, 1.20) * sigma_t * (dt_km * 1000.0));
             scat += trans * local_l * (1.0 - step_t);
             trans *= step_t;
-            if (trans < 0.03) break;
+            if (trans < 0.025) break;
         }
     }
-    float hor_fade = smoothstep(0.04, 0.20, dir.y);
+    float hor_fade = smoothstep(0.02, 0.16, dir.y);
     return vec4(scat * hor_fade, mix(1.0, trans, hor_fade));
 }
 
@@ -337,7 +443,7 @@ vec3 eval_sun_and_eclipse(
     return max(eclipsed, vec3(0.0)) * sun_vis;
 }
 
-vec3 eval_sky(vec3 dir, out float eclipse_dim_out) {
+vec3 eval_sky(vec3 dir, vec2 px, out float eclipse_dim_out) {
     vec3 sun_d = normalize(u_sky.sun_dir_intensity.xyz);
     vec3 moon_d = normalize(u_sky.moon_dir_intensity.xyz);
     float mu_v = clamp(dir.y, -1.0, 1.0);
@@ -361,13 +467,13 @@ vec3 eval_sky(vec3 dir, out float eclipse_dim_out) {
     float twi_f = exp(-pow((mu_s - 0.04) / 0.14, 2.0));
     float hor_f = pow(1.0 - abs(mu_v), 3.2);
 
-    vec3 day_col = mix(vec3(0.32, 0.66, 1.12), vec3(0.05, 0.26, 0.96), clamp(mu_v * 1.45, 0.0, 1.0));
+    vec3 day_col = mix(vec3(0.28, 0.58, 1.06), vec3(0.025, 0.15, 0.88), clamp(pow(max(mu_v, 0.0), 0.68) * 1.25, 0.0, 1.0));
     vec3 twi_col = mix(vec3(1.35, 0.28, 0.08), vec3(0.18, 0.08, 0.38), clamp(mu_v * 1.6, 0.0, 1.0));
     vec3 night_col = mix(vec3(0.008, 0.015, 0.048), vec3(0.001, 0.004, 0.016), clamp(mu_v * 1.8, 0.0, 1.0));
 
     // Blend exact Bruneton precomputed scattering with crisp Forest clear daytime baseline.
     vec3 bruneton_sky = max(sc.rgb * ray_p * 3.2, vec3(0.0));
-    vec3 sky = mix(night_col, mix(day_col, bruneton_sky, 0.42), day_f);
+    vec3 sky = mix(night_col, mix(day_col, bruneton_sky, 0.36), day_f);
     sky = mix(sky, twi_col, twi_f * (0.68 + 0.32 * hor_f));
     // Darken sky dome toward deep indigo-black during solar eclipse totality.
     sky = mix(sky, mix(night_col * 1.2, twi_col * 0.20, hor_f), tot_eff * 0.96);
@@ -404,8 +510,8 @@ vec3 eval_sky(vec3 dir, out float eclipse_dim_out) {
     vec2 wind_dir = (length(pc.weather_wind.zw) > 0.01) ? normalize(pc.weather_wind.zw) : vec2(1.0, 0.0);
     float wind_spd = (pc.ground_bounce_flags.w > 0.01) ? pc.ground_bounce_flags.w : 1.0;
     vec4 clouds = raymarch_volumetric_clouds(
-        dir, sun_d, cov, day_f, twi_f, u_sky.sky_params.z,
-        eclipse_dim_out, clamp(pc.weather_wind.y, 0.0, 1.0), wind_dir, wind_spd
+        dir, sun_d, irr, t_sun, cov, day_f, twi_f, u_sky.sky_params.z,
+        eclipse_dim_out, clamp(pc.weather_wind.y, 0.0, 1.0), wind_dir, wind_spd, px
     );
     sky = sky * clouds.a + clouds.rgb;
 
@@ -435,22 +541,21 @@ void main() {
     float eclipse_dim = 1.0;
     vec3 color;
     if (depth <= 1e-5) {
-        vec3 sky = eval_sky(dir, eclipse_dim);
-        vec4 lit_px = texelFetch(u_deferred_lit, px, 0);
-        color = (lit_px.a > 0.01) ? mix(sky, lit_px.rgb, clamp(lit_px.a, 0.0, 1.0)) : sky;
+        color = eval_sky(dir, vec2(px), eclipse_dim);
     } else {
         color = texelFetch(u_deferred_lit, px, 0).rgb;
-        float fog_start = max(pc.fog_tint_start.w, 0.0);
+        float fog_start = max(pc.fog_tint_start.w, 38.0);
         float eff_dist = max(dist - fog_start, 0.0);
-        float ap = 1.0 - exp(-eff_dist * max(u_sky.camera_params.z, 0.001));
-        vec3 ap_sky = eval_sky(vec3(dir.x, max(dir.y, 0.05), dir.z), eclipse_dim);
+        float ap = 1.0 - exp(-eff_dist * max(u_sky.camera_params.z, 0.0008));
+        vec3 ap_sky = eval_sky(vec3(dir.x, max(dir.y, 0.05), dir.z), vec2(px), eclipse_dim);
         vec3 fog_tint = (dot(pc.fog_tint_start.rgb, vec3(1.0)) > 0.01)
             ? mix(ap_sky, pc.fog_tint_start.rgb * max(eclipse_dim * smoothstep(-0.15, 0.25, u_sky.sun_dir_intensity.y), 0.03), 0.35)
             : ap_sky;
-        color = mix(color, fog_tint, clamp(ap * 0.42, 0.0, 0.58));
+        color = mix(color, fog_tint, clamp(ap * 0.24, 0.0, 0.48));
 
-        // Far height fog (falloff 0.045) for layered atmospheric valley depth.
-        float fh = exp(-max(ray.y + 8.0, 0.0) * FAR_HEIGHT_FOG_FALLOFF);
+        // Far height fog (falloff 0.045) anchored to world altitude above sea level.
+        float world_y = ray.y + pc.cam_world_pos_sea_y.y - pc.cam_world_pos_sea_y.w;
+        float fh = exp(-max(world_y + 2.0, 0.0) * FAR_HEIGHT_FOG_FALLOFF);
         float far_amt = (1.0 - exp(-max(dist - FROXEL_FAR_M * 0.65, 0.0) * 0.0016)) * fh;
         color = mix(color, fog_tint, clamp(far_amt * 0.45, 0.0, 0.55));
     }

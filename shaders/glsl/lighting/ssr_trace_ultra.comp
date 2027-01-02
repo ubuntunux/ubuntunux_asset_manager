@@ -1,9 +1,13 @@
 #version 450
 
 // Temporal Screen-Space Reflections Raymarch Compute Pass (`StoneAge Ultra`).
-// Samples roughness-driven mip from `prev_scene_hdr` (real HDR lit sky/clouds/emissives!)
-// and accumulates across frames via `rt3_velocity` reprojection.
+// Shares exact weather wetness + organic fBm mud puddle mask + 2-layer concentric rain ripples
+// with `deferred_lighting_hdr.comp` so wet terrain puddles reflect characters, trees, and sky crisply.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint SHADING_SUBSURFACE_FACE = 1u;
+const uint SHADING_FOLIAGE = 2u;
+const uint SHADING_UNLIT = 4u;
 
 layout(push_constant) uniform SsrPushConstants {
     vec4 screen_size_inv;
@@ -23,11 +27,73 @@ layout(set = 0, binding = 4) uniform sampler2D u_normal;
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D u_ssr_out;
 layout(set = 0, binding = 6) uniform sampler2D u_velocity;
 layout(set = 0, binding = 7) uniform sampler2D u_ssr_history;
+layout(set = 0, binding = 8) uniform UltraLightParams {
+    vec4 style_flags;       // x=half_lambert, y=shadow_tint, z=rim_light, w=foliage_sss
+    vec4 ocean_caustics;    // x=enable_caustics, y=sea_level_y, z=time_sec, w=cam_world_y
+    vec4 cluster_z;         // x=near, y=far, z=max_ibl_mip, w=gi_mask
+    vec4 cam_world_pos;     // xyz=cam world pos, w=cloud_coverage
+    vec4 weather_params;    // x=wetness, y=rain_intensity, z=wind_strength, w=moon_phase
+    vec4 ground_bounce_sky; // rgb=ground_bounce_albedo, w=eclipse_totality
+} u_up;
 
 vec3 reconstruct_cam_rel(vec2 uv, float depth_rev_z) {
     vec4 clip = vec4(uv * 2.0 - 1.0, depth_rev_z, 1.0);
     vec4 wp = u_cam.inv_view_proj_cam_rel * clip;
     return wp.xyz / max(abs(wp.w), 1e-6);
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
+}
+
+vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+float value_noise_2d(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+vec2 compute_rain_ripple_gradient(vec2 world_xz, float time) {
+    vec2 grad = vec2(0.0);
+    for (int layer = 0; layer < 2; ++layer) {
+        float scale = (layer == 0) ? 1.85 : 2.95;
+        vec2 uv = world_xz * scale + vec2(float(layer) * 17.3, float(layer) * 9.7);
+        vec2 cell = floor(uv);
+        vec2 local = fract(uv);
+        vec2 rnd = hash22(cell + float(layer) * 31.7);
+        float cycle = fract(time * 0.85 + rnd.x * 1.7 + rnd.y * 0.9);
+        vec2 drop_center = 0.2 + 0.6 * rnd;
+        vec2 delta = local - drop_center;
+        float dist = length(delta);
+        float ring_radius = cycle * 0.48;
+        float ring_delta = dist - ring_radius;
+        float env = exp(-ring_delta * ring_delta * 110.0) * (1.0 - cycle) * smoothstep(0.0, 0.08, cycle);
+        float wave = sin(ring_delta * 42.0) * env;
+        grad += (delta / max(dist, 0.005)) * wave;
+    }
+    return grad;
+}
+
+float eval_puddle_mask(vec3 wp, float sea_y, vec3 n_world, float wetness) {
+    float above_sea = smoothstep(sea_y + 0.12, sea_y + 0.75, wp.y);
+    float flat_ground = smoothstep(0.86, 0.97, n_world.y);
+    float n0 = value_noise_2d(wp.xz * 0.17);
+    float n1 = value_noise_2d(wp.xz * 0.48 + vec2(11.3, 5.7));
+    float puddle_noise = n0 * 0.68 + n1 * 0.32;
+    float thresh = mix(0.82, 0.36, wetness);
+    return smoothstep(thresh, thresh + 0.14, puddle_noise) * flat_ground * above_sea * smoothstep(0.12, 0.55, wetness);
 }
 
 void main() {
@@ -44,26 +110,50 @@ void main() {
 
     float roughness = texelFetch(u_material, px, 0).r;
     float rough_cutoff = max(pc.params.z, 0.05);
-    if (roughness >= rough_cutoff) {
+    vec4 n_samp = texelFetch(u_normal, px, 0);
+    uint sid = uint(round(clamp(n_samp.a * 255.0, 0.0, 4.0)));
+    float wetness = clamp(u_up.weather_params.x, 0.0, 1.0);
+    float rain_int = clamp(u_up.weather_params.y, 0.0, 1.0);
+
+    if (wetness <= 0.02 && roughness >= rough_cutoff) {
         imageStore(u_ssr_out, px, vec4(0.0));
         return;
     }
 
     vec3 pos_cr = reconstruct_cam_rel(uv, d0);
-    vec3 n_world = normalize(texelFetch(u_normal, px, 0).xyz * 2.0 - 1.0);
-    vec3 refl = normalize(reflect(normalize(pos_cr), n_world));
+    vec3 n_world = normalize(n_samp.xyz * 2.0 - 1.0);
+    float puddle = 0.0;
+    if (wetness > 0.02 && sid != SHADING_UNLIT && sid != SHADING_SUBSURFACE_FACE && sid != SHADING_FOLIAGE) {
+        vec3 wp = pos_cr + u_up.cam_world_pos.xyz;
+        puddle = eval_puddle_mask(wp, u_up.ocean_caustics.y, n_world, wetness);
+        roughness = mix(roughness, 0.03, clamp(puddle * 0.96 + wetness * 0.32, 0.0, 0.96));
+        n_world = normalize(mix(n_world, vec3(0.0, 1.0, 0.0), puddle * 0.94));
+        if (rain_int > 0.01 && puddle > 0.05) {
+            vec2 rg = compute_rain_ripple_gradient(wp.xz, u_up.ocean_caustics.z) * (rain_int * puddle * 0.16);
+            n_world = normalize(vec3(n_world.x + rg.x, n_world.y, n_world.z + rg.y));
+        }
+    }
+    if (puddle > 0.15) {
+        rough_cutoff = max(rough_cutoff, 0.45);
+    }
 
+    if (roughness >= rough_cutoff) {
+        imageStore(u_ssr_out, px, vec4(0.0));
+        return;
+    }
+
+    vec3 refl = normalize(reflect(normalize(pos_cr), n_world));
     float max_dist = max(pc.params.x, 1.0);
     float thickness = max(pc.params.y, 0.1);
-    const int STEPS = 24;
+    const int STEPS = 32;
     float step_len = max_dist / float(STEPS);
 
     vec3 hit_color = vec3(0.0);
     float conf = 0.0;
-    float lod = clamp(roughness * 4.5, 0.0, 4.0);
+    float lod = clamp(roughness * 4.0, 0.0, 3.5);
 
     for (int i = 1; i <= STEPS; ++i) {
-        float t = (float(i) * float(i)) / float(STEPS * STEPS) * max_dist + 0.16;
+        float t = (float(i) * float(i)) / float(STEPS * STEPS) * max_dist + 0.14;
         vec3 rp = pos_cr + refl * t;
         vec4 clip = u_cam.view_proj_cam_rel * vec4(rp, 1.0);
         if (clip.w <= 1e-4) break;
@@ -81,7 +171,7 @@ void main() {
                 float edge_fade = smoothstep(0.0, 0.12, edge);
                 float rough_fade = 1.0 - smoothstep(rough_cutoff * 0.35, rough_cutoff, roughness);
                 float dist_fade = 1.0 - clamp(t / max_dist, 0.0, 1.0);
-                conf = clamp(edge_fade * rough_fade * (0.45 + 0.55 * dist_fade) * pc.params.w, 0.0, 1.0);
+                conf = clamp(edge_fade * rough_fade * (0.48 + 0.52 * dist_fade) * pc.params.w, 0.0, 1.0);
                 break;
             }
         }

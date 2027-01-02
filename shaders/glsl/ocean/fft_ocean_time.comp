@@ -35,7 +35,7 @@ void main() {
     vec2 h0_conj = h0_data.zw;
 
     float half_n = float(n) * 0.5;
-    vec2 k = (2.0 * PI * vec2(float(gid.x) - half_n, float(gid.y) - half_n)) / max(pc.patch_size_m, 8.0);
+    vec2 k = (2.0 * PI * vec2(float(gid.x) - half_n, float(gid.y) - half_n)) / max(pc.patch_size_m, 0.5);
     float klen = length(k);
     float omega = sqrt(9.81 * klen * (1.0 + (klen * klen) / (370.0 * 370.0)));
     float cos_w = cos(omega * pc.time_sec);
@@ -47,10 +47,12 @@ void main() {
     float inv_k = (klen > 1e-5) ? (1.0 / klen) : 0.0;
     vec2 dx_kt = vec2(h_kt.y, -h_kt.x) * (k.x * inv_k);
     vec2 dz_kt = vec2(h_kt.y, -h_kt.x) * (k.y * inv_k);
-    vec2 sx_kt = ih_kt * k.x;
-    vec2 sz_kt = ih_kt * k.y;
-    // Divergence term for Jacobian wave-crest folding: (dDx/dx + dDz/dz) in frequency domain.
-    float j_div = klen * pc.choppiness;
+    float inv_m_scale = max(pc.patch_size_m, 0.5) / (2.0 * PI * 32.0);
+    vec2 km = k * inv_m_scale;
+    vec2 sx_kt = ih_kt * km.x;
+    vec2 sz_kt = ih_kt * km.y;
+    // Divergence term for Jacobian wave-crest folding in dimensionless mode space.
+    float j_div = length(km) * pc.choppiness;
     vec2 j_kt = h_kt * j_div;
 
     imageStore(u_spec_h_dx, gid, vec4(h_kt, dx_kt));

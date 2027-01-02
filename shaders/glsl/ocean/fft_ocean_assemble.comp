@@ -1,14 +1,16 @@
 #version 450
 
-// True 2D FFT Ocean — Spatial Assembly: Displacement, Exact Normal, Slope Variance,
-// Jacobian Folding Foam, and Raindrop Concentric Ripples (`256x256` RGBA16F x 2).
+// True 2D FFT Ocean — Spatial Assembly per cascade (`256x256` RGBA16F x 2).
+// Writes displacement+foam into `u_disp_foam` and `(sx, sz, sx^2, sz^2)` into `u_normal_var`
+// so hardware linear mip-blitting computes exact sub-pixel Ross slope variance:
+//   var = max((E[sx^2] - E[sx]^2) + (E[sz^2] - E[sz]^2), 0.0).
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(push_constant) uniform OceanAssemblePc {
     uint grid_size;
-    float time_sec;
+    float disp_scale;
+    float slope_scale;
     float choppiness;
-    float rain_intensity;
 } pc; // 16B
 
 layout(set = 0, binding = 0) uniform sampler2D u_ifft_h_dx;
@@ -17,12 +19,6 @@ layout(set = 0, binding = 2) uniform sampler2D u_ifft_sz_j;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D u_disp_foam;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D u_normal_var;
 
-float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int n = int(pc.grid_size);
@@ -30,39 +26,24 @@ void main() {
         return;
     }
 
-    // FFT shift sign flip (-1)^(x+y) & normalization (scaled cleanly for visible ocean swell).
+    // FFT shift sign flip (-1)^(x+y) & normalization.
     float sign_flip = (((gid.x + gid.y) & 1) == 0) ? 1.0 : -1.0;
-    float inv_scale = 1.0 / float(n);
-    float s = sign_flip * inv_scale;
+    float s = sign_flip / (float(n) * 0.5);
 
     vec4 hd = texelFetch(u_ifft_h_dx, gid, 0) * s;
     vec4 zs = texelFetch(u_ifft_dz_sx, gid, 0) * s;
     vec4 sj = texelFetch(u_ifft_sz_j, gid, 0) * s;
 
-    float h = clamp(hd.x * 1.4, -0.52, 0.52);
-    float dx = clamp(hd.z * pc.choppiness * 0.9, -0.45, 0.45);
-    float dz = clamp(zs.x * pc.choppiness * 0.9, -0.45, 0.45);
-    float sx = zs.z * 0.42;
-    float sz = sj.x * 0.42;
-    float j_div = sj.z * 0.35;
-
-    vec2 uv = (vec2(gid) + 0.5) / float(n);
-    if (pc.rain_intensity > 0.001) {
-        vec2 cell = floor(uv * 22.0);
-        vec2 f = fract(uv * 22.0) - 0.5;
-        float rp = fract(pc.time_sec * 1.45 + hash21(cell));
-        float dist = length(f);
-        float ripple = sin((dist - rp * 0.45) * 48.0) * exp(-dist * 7.8) * (1.0 - rp);
-        h += ripple * 0.045 * pc.rain_intensity;
-        sx += ripple * 0.12 * pc.rain_intensity;
-        sz += ripple * 0.12 * pc.rain_intensity;
-    }
-
-    vec3 normal = normalize(vec3(-sx, 1.0, -sz));
-    float slope_var = clamp((sx * sx + sz * sz) * 1.6, 0.0, 1.0);
-    float jacobian = 1.0 - j_div;
-    float foam = clamp((1.0 - jacobian) * 1.35 + smoothstep(0.32, 0.85, h) * 0.65 + slope_var * 0.35, 0.0, 1.0);
+    float h = clamp(hd.x * pc.disp_scale, -1.2, 1.2);
+    float dx = clamp(hd.z * pc.choppiness * pc.disp_scale, -1.0, 1.0);
+    float dz = clamp(zs.x * pc.choppiness * pc.disp_scale, -1.0, 1.0);
+    float sx = clamp(zs.z * pc.slope_scale, -2.5, 2.5);
+    float sz = clamp(sj.x * pc.slope_scale, -2.5, 2.5);
+    float j_div = sj.z * pc.slope_scale * 0.55;
+    float foam = clamp((j_div - 0.35) * 1.15 + smoothstep(0.28, 0.65, h) * 0.35, 0.0, 1.0);
 
     imageStore(u_disp_foam, gid, vec4(dx, h, dz, foam));
-    imageStore(u_normal_var, gid, vec4(normal * 0.5 + 0.5, slope_var));
+    // Store linear slopes + squared slopes so hardware mip-blitting computes exact
+    // E[sx], E[sz], E[sx^2], E[sz^2] for sub-pixel Ross slope variance.
+    imageStore(u_normal_var, gid, vec4(sx, sz, sx * sx, sz * sz));
 }
