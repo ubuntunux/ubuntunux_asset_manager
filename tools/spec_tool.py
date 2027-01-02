@@ -20,6 +20,9 @@ Subcommands:
                  directly from Rust (.rs) or Haskell (.hs) sources even when empty
                  (--verbose also writes OUTLINE_VERBOSE.txt with full call stacks).
   --self-test    Run synthetic end-to-end self-tests in a temporary directory.
+
+All CLI subcommand output (stdout + stderr) is automatically teed to
+`tmp/<YYYYMMDD_HHMMSS>_spec_tool_<tag>.log` (disable with `--no-log`).
 """
 
 from __future__ import annotations
@@ -4205,13 +4208,140 @@ def run_self_test() -> int:
         if cmd_summary(pkg_root, pkg_root / "spec_headers", file_filter="Pkg", as_json=False) != 0:
             failures.append("Expected `cmd_summary` to succeed on directory prefix filter 'Pkg'")
 
+        # 14. Automatic tee logging to tmp/<YYYYMMDD_HHMMSS>_spec_tool_<tag>.log (and --no-log).
+        if main(["--root", str(pkg_root), "summary", "--file", "Pkg"]) != 0:
+            failures.append("Expected `main summary --file Pkg` to succeed with tee logging")
+        if main(["--root", str(pkg_root), "outline", "--file", "Pkg", "--json"]) != 0:
+            failures.append("Expected `main outline --file Pkg --json` to succeed with tee logging")
+        log_dir = pkg_root / "tmp"
+        log_files = sorted(log_dir.glob("*_spec_tool_*.log")) if log_dir.is_dir() else []
+        sum_logs = [p for p in log_files if "_spec_tool_summary_Pkg" in p.name]
+        json_logs = [p for p in log_files if "_spec_tool_outline_Pkg_json" in p.name]
+        if len(sum_logs) != 1 or len(json_logs) != 1:
+            failures.append(f"Expected 1 summary and 1 outline json log in {log_dir}, got {[p.name for p in log_files]}")
+        else:
+            sum_txt = sum_logs[0].read_text(encoding="utf-8")
+            if "Mod.hs" not in sum_txt or "fns: f" not in sum_txt:
+                failures.append(f"Unexpected summary log contents:\n{sum_txt}")
+            try:
+                parsed_log = json.loads(json_logs[0].read_text(encoding="utf-8"))
+                if not parsed_log.get("modules"):
+                    failures.append(f"Expected non-empty modules in JSON log, got {parsed_log}")
+            except json.JSONDecodeError as exc:
+                failures.append(f"Expected clean JSON in outline log, got error {exc}")
+        before_count = len(log_files)
+        if main(["--root", str(pkg_root), "--no-log", "summary", "--file", "Pkg"]) != 0:
+            failures.append("Expected `main --no-log summary` to succeed")
+        after_logs = sorted(log_dir.glob("*_spec_tool_*.log")) if log_dir.is_dir() else []
+        if len(after_logs) != before_count:
+            failures.append(f"Expected --no-log not to create extra logs, got {before_count} -> {len(after_logs)}")
+
     if failures:
         print("[spec-tool:SELFTEST-FAIL]")
         for f in failures:
             print("  " + f)
         return 1
-    print("[spec-tool:SELFTEST-PASS] checks=13 violations=0")
+    print("[spec-tool:SELFTEST-PASS] checks=14 violations=0")
     return 0
+
+
+class _TeeStream:
+    def __init__(self, orig: object, log_fp: object) -> None:
+        self._orig = orig
+        self._log_fp = log_fp
+
+    def write(self, s: str) -> int:
+        self._orig.write(s)  # type: ignore[attr-defined]
+        self._log_fp.write(s)  # type: ignore[attr-defined]
+        return len(s)
+
+    def writelines(self, lines: Sequence[str]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        self._orig.flush()  # type: ignore[attr-defined]
+        self._log_fp.flush()  # type: ignore[attr-defined]
+
+    def isatty(self) -> bool:
+        fn = getattr(self._orig, "isatty", None)
+        return bool(fn()) if callable(fn) else False
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._orig, name)
+
+
+def _sanitize_log_segment(raw: str, max_len: int = 32) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", raw).strip("_")
+    return cleaned[:max_len].strip("_")
+
+
+def _build_log_tag(args: argparse.Namespace) -> str:
+    parts: List[str] = ["self-test"] if args.self_test else [str(args.cmd)]
+    if not args.self_test:
+        cmd = args.cmd
+        if cmd in ("outline", "summary"):
+            if getattr(args, "file", None):
+                parts.append(str(args.file))
+            if getattr(args, "expand_imports", False):
+                parts.append("expand")
+            if getattr(args, "verbose", False):
+                parts.append("verbose")
+            if getattr(args, "json", False):
+                parts.append("json")
+        elif cmd == "check":
+            if getattr(args, "no_ghc", False):
+                parts.append("no-ghc")
+        elif cmd == "diff":
+            if getattr(args, "staged", False):
+                parts.append("staged")
+            base = getattr(args, "base", "HEAD")
+            if base and base != "HEAD":
+                parts.append(str(base))
+            if getattr(args, "json", False):
+                parts.append("json")
+        elif cmd == "run":
+            if getattr(args, "module", None):
+                parts.append(str(args.module))
+            if getattr(args, "expr", None):
+                parts.append(str(args.expr))
+        elif cmd == "check-anchors":
+            if getattr(args, "strict", False):
+                parts.append("strict")
+        elif cmd == "resolve":
+            if getattr(args, "scope", "all") != "all":
+                parts.append(str(args.scope))
+            if getattr(args, "dry_run", False):
+                parts.append("dry-run")
+            if getattr(args, "verbose", False):
+                parts.append("verbose")
+        elif cmd == "extract":
+            files = getattr(args, "files", None) or []
+            if files:
+                parts.append(pathlib.Path(str(files[0])).stem)
+            elif getattr(args, "scope", "all") != "all":
+                parts.append(str(args.scope))
+            if getattr(args, "verbose", False):
+                parts.append("verbose")
+        elif cmd == "build":
+            if getattr(args, "out", None):
+                parts.append(pathlib.Path(str(args.out)).stem)
+
+    sanitized = [s for p in parts if (s := _sanitize_log_segment(p))]
+    tag = "_".join(sanitized) or "run"
+    return tag[:64].strip("_") or "run"
+
+
+def _allocate_log_path(root: pathlib.Path, tag: str) -> pathlib.Path:
+    tmp_dir = root / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    candidate = tmp_dir / f"{stamp}_spec_tool_{tag}.log"
+    n = 1
+    while candidate.exists():
+        candidate = tmp_dir / f"{stamp}_spec_tool_{tag}_{n}.log"
+        n += 1
+    return candidate
 
 
 def main(
@@ -4222,6 +4352,7 @@ def main(
     ap = argparse.ArgumentParser(description="Outliner-style Haskell Super Header tool.")
     ap.add_argument("--root", type=pathlib.Path, default=effective_root, help="Project root directory.")
     ap.add_argument("--spec-dir", type=str, default=None, help="Relative spec headers directory (defaults to spec_headers.ini or spec_headers).")
+    ap.add_argument("--no-log", action="store_true", help="Disable writing execution output log to tmp/.")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic self-tests.")
     sub = ap.add_subparsers(dest="cmd")
 
@@ -4284,67 +4415,112 @@ def main(
     )
 
     args = ap.parse_args(argv)
-    if args.self_test:
-        return run_self_test()
+    if not args.self_test and args.cmd is None:
+        ap.print_help()
+        return 1
 
     root = args.root.resolve()
-    cfg = load_spec_config(root, spec_dir_override=args.spec_dir)
-    spec_dir = root / cfg.spec_dir
-    if args.cmd == "check":
-        return cmd_check(root, spec_dir, no_ghc=args.no_ghc, max_loc=cfg.max_loc)
-    if args.cmd == "build":
-        return cmd_build(root, spec_dir, out_bin=args.out)
-    if args.cmd == "run":
-        return cmd_run(root, spec_dir, expr=args.expr, module=args.module)
-    if args.cmd == "outline":
-        return cmd_outline(
-            root,
-            spec_dir,
-            file_filter=args.file,
-            as_json=args.json,
-            expand_imports=args.expand_imports,
-            verbose=args.verbose,
-        )
-    if args.cmd == "summary":
-        return cmd_summary(
-            root,
-            spec_dir,
-            file_filter=args.file,
-            as_json=args.json,
-        )
-    if args.cmd == "diff":
-        return cmd_diff(root, spec_dir, base=args.base, staged=args.staged, as_json=args.json)
-    if args.cmd == "check-anchors":
-        return cmd_check_anchors(root, spec_dir, strict=args.strict)
-    if args.cmd == "resolve":
-        return cmd_resolve(
-            root,
-            spec_dir,
-            scope=args.scope,
-            dry_run=args.dry_run,
-            verbose=args.verbose,
-            verify=not args.no_verify,
-            cfg=cfg,
-        )
-    if args.cmd == "extract":
-        out_dir = (
-            (pathlib.Path(args.out_dir) if pathlib.Path(args.out_dir).is_absolute() else root / args.out_dir)
-            if args.out_dir
-            else spec_dir
-        )
-        return cmd_extract(
-            root,
-            out_dir,
-            scope=args.scope,
-            explicit_files=args.files,
-            force=args.force,
-            verify=args.verify,
-            verbose=args.verbose,
-            cfg=cfg,
-        )
 
-    ap.print_help()
-    return 1
+    def _run_dispatched() -> int:
+        if args.self_test:
+            return run_self_test()
+        cfg = load_spec_config(root, spec_dir_override=args.spec_dir)
+        spec_dir = root / cfg.spec_dir
+        if args.cmd == "check":
+            return cmd_check(root, spec_dir, no_ghc=args.no_ghc, max_loc=cfg.max_loc)
+        if args.cmd == "build":
+            return cmd_build(root, spec_dir, out_bin=args.out)
+        if args.cmd == "run":
+            return cmd_run(root, spec_dir, expr=args.expr, module=args.module)
+        if args.cmd == "outline":
+            return cmd_outline(
+                root,
+                spec_dir,
+                file_filter=args.file,
+                as_json=args.json,
+                expand_imports=args.expand_imports,
+                verbose=args.verbose,
+            )
+        if args.cmd == "summary":
+            return cmd_summary(
+                root,
+                spec_dir,
+                file_filter=args.file,
+                as_json=args.json,
+            )
+        if args.cmd == "diff":
+            return cmd_diff(root, spec_dir, base=args.base, staged=args.staged, as_json=args.json)
+        if args.cmd == "check-anchors":
+            return cmd_check_anchors(root, spec_dir, strict=args.strict)
+        if args.cmd == "resolve":
+            return cmd_resolve(
+                root,
+                spec_dir,
+                scope=args.scope,
+                dry_run=args.dry_run,
+                verbose=args.verbose,
+                verify=not args.no_verify,
+                cfg=cfg,
+            )
+        if args.cmd == "extract":
+            out_dir = (
+                (pathlib.Path(args.out_dir) if pathlib.Path(args.out_dir).is_absolute() else root / args.out_dir)
+                if args.out_dir
+                else spec_dir
+            )
+            return cmd_extract(
+                root,
+                out_dir,
+                scope=args.scope,
+                explicit_files=args.files,
+                force=args.force,
+                verify=args.verify,
+                verbose=args.verbose,
+                cfg=cfg,
+            )
+        ap.print_help()
+        return 1
+
+    if args.no_log:
+        return _run_dispatched()
+
+    orig_stdout = sys.stdout
+    orig_stderr = sys.stderr
+    log_path: Optional[pathlib.Path] = None
+    log_fp = None
+    try:
+        try:
+            tag = _build_log_tag(args)
+            log_path = _allocate_log_path(root, tag)
+            log_fp = log_path.open("w", encoding="utf-8")
+        except OSError as exc:
+            print(f"[spec-log:WARN] failed to open log file: {exc}", file=orig_stderr)
+            log_path = None
+            log_fp = None
+
+        if log_fp is not None:
+            sys.stdout = _TeeStream(orig_stdout, log_fp)  # type: ignore[assignment]
+            sys.stderr = _TeeStream(orig_stderr, log_fp)  # type: ignore[assignment]
+
+        rc = _run_dispatched()
+    finally:
+        if log_fp is not None:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            sys.stdout = orig_stdout
+            sys.stderr = orig_stderr
+            log_fp.close()
+
+    if log_path is not None:
+        try:
+            rel_log = log_path.relative_to(root).as_posix()
+        except ValueError:
+            rel_log = str(log_path)
+        print(f"[spec-log] {rel_log}", file=orig_stderr)
+    return rc
 
 
 if __name__ == "__main__":
