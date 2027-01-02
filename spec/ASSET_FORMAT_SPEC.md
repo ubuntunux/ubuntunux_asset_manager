@@ -14,6 +14,7 @@ ubuntunux_asset_manager/          # 전 언어 공용 서브모듈 (Rust/Haskell
 │   ├── audio/                    # ADR-013 폐루프 프로시저럴 오디오 (dsp_core, sc_pipeline, audit_audio, _template_nrt.scd)
 │   ├── cleanup_tmp_runs.py       # 로컬 tmp/ 자동 정리기
 │   ├── spec_tool.py              # 전 언어 공용 Haskell 아웃라이너 슈퍼 헤더(spec_headers) CLI
+│   ├── visual_critic/            # 3계층 비주얼 교차 검증(Tier 1A/1B/2 GPU/3 컨택트 시트) & 캡처 러너
 │   ├── verify_asset_manager.py   # 독립 검증 러너 (`run_test.sh` 진입점)
 │   └── visualize_data.py         # 웹 Data Atlas 생성기
 └── crates/                       # 0% 런타임/렌더러 의존성 워크스페이스

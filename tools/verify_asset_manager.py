@@ -138,6 +138,21 @@ def build_steps(
                 None,
             ),
             (
+                "visual_critic_unittest",
+                [
+                    sys.executable,
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    "tools/visual_critic/tests",
+                    "-t",
+                    "tools",
+                ],
+                REPO_ROOT,
+                None,
+            ),
+            (
                 "forge_verify_golden",
                 [str(forge_cli), "verify-golden", "--spec-dir", "spec"],
                 REPO_ROOT,
@@ -204,6 +219,7 @@ def run_self_test() -> int:
     quick_names = [s[0] for s in build_steps("quick", fake_dir, False, False)]
     full_names = [s[0] for s in build_steps("full", fake_dir, True, True)]
     assert "blender_addon_unittest" in quick_names and "audio_dsp_unittest" in quick_names, quick_names
+    assert "visual_critic_unittest" in quick_names, quick_names
     assert "forge_verify_golden" in quick_names and "verify_cross_lang" in quick_names, quick_names
     assert "forge_mcp_verify_dual" in quick_names, quick_names
     assert "sc_pipeline_self_test" not in quick_names and "forge_cook_shd_suite" not in quick_names, quick_names

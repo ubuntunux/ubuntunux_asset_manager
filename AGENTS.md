@@ -40,7 +40,7 @@
    cargo test --workspace
    ```
 2. **실행 검증:** `./run_test.sh --profile full --static --build` (결과는 Git 무시 대상 `tmp/<YYYYMMDD_HHMMSS>_<tag>/`에 보관·자동 정리)
-   - `blender_addon_unittest`, `audio_dsp_unittest`, `sc_pipeline_self_test`, `forge_verify_golden`, `verify_cross_lang`, `forge_mcp_verify_dual`, `forge_cook_shd_suite` 모두 통과.
+   - `blender_addon_unittest`, `audio_dsp_unittest`, `visual_critic_unittest`, `sc_pipeline_self_test`, `forge_verify_golden`, `verify_cross_lang`, `forge_mcp_verify_dual`, `forge_cook_shd_suite` 모두 통과.
 3. **변경 점검 및 문서 동기화 (`git commit` / `git push` 직접 실행 금지):**
    - `spec/ASSET_FORMAT_SPEC.md`, `README.md`, `AGENTS.md`를 코드 변경과 함께 동기화하고 `git status`를 점검합니다.
    - 에이전트는 절대 직접 `git commit`/`git push`를 실행하지 않습니다.
