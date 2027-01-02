@@ -616,20 +616,6 @@ def audit_spec_file(root: pathlib.Path, fp: pathlib.Path, max_loc: int = MAX_SPE
     return hits
 
 
-def collect_target_warnings(root: pathlib.Path, spec_dir: pathlib.Path) -> List[str]:
-    warns: List[str] = []
-    for mod in load_spec_modules(root, spec_dir):
-        if pathlib.Path(mod.rel_path).name == PRELUDE_NAME:
-            continue
-        if not mod.targets:
-            warns.append(f"[WARN] {mod.rel_path}: missing -- @target: <path> metadata")
-            continue
-        for tgt in mod.targets:
-            if not (root / tgt).is_file():
-                warns.append(f"[WARN] {mod.rel_path}: @target path does not exist: {tgt}")
-    return warns
-
-
 def run_ghc_check(root: pathlib.Path, spec_dir: pathlib.Path, files: Sequence[pathlib.Path]) -> List[str]:
     ghc = shutil.which("ghc")
     if not ghc:
@@ -1242,11 +1228,7 @@ def _ext_render_module(mod: _ExtModule, is_rust: bool, max_loc: int = MAX_SPEC_L
         "{-# LANGUAGE GHC2021 #-}",
         "{-# LANGUAGE NoFieldSelectors #-}",
         "{-# LANGUAGE OverloadedRecordDot #-}",
-        "",
-        f"-- @target: {mod.rel_path}",
     ]
-    if mod.anchors:
-        header.append(f"-- @anchor: {mod.rel_path} :: {', '.join(mod.anchors)}")
 
     def _assemble(t_blks: List[List[str]], fn_list: List[_ExtFn], truncated_cnt: int) -> str:
         exp_items = [f"{b[0].split()[1]} (..)" for b in t_blks] + [f.hs_name for f in fn_list]
@@ -1288,15 +1270,13 @@ def _ext_render_module(mod: _ExtModule, is_rust: bool, max_loc: int = MAX_SPEC_L
             return src
 
 
-def _ext_render_outline(mods: Sequence[_ExtModule], default_target: str) -> str:
-    _ = mods
+def _ext_render_outline(mods: Sequence[_ExtModule], default_target: str = "") -> str:
+    _ = (mods, default_target)
     lines = [
         "{-# LANGUAGE DuplicateRecordFields #-}",
         "{-# LANGUAGE GHC2021 #-}",
         "{-# LANGUAGE NoFieldSelectors #-}",
         "{-# LANGUAGE OverloadedRecordDot #-}",
-        "",
-        f"-- @target: {default_target}",
         "",
         "module Outline",
         "  ( OutlineState (..)",
@@ -1941,18 +1921,32 @@ def _resolve_sync_anchors_in_text(
     return new_text, changed, notes
 
 
+def _build_source_spec_map(
+    root: pathlib.Path,
+    cfg: Optional[SpecConfig] = None,
+    scope: str = "all",
+) -> Tuple[Dict[str, pathlib.Path], Dict[str, str]]:
+    eff_cfg = cfg if cfg is not None else load_spec_config(root)
+    spec_dir = root / eff_cfg.spec_dir
+    sources = _ext_discover_sources(root, scope=scope, explicit_files=(), cfg=eff_cfg)
+    used_mods: Set[str] = {"SpecPrelude", ENTRY_MODULE_NAME}
+    mod_to_src: Dict[str, pathlib.Path] = {}
+    spec_rel_to_src_rel: Dict[str, str] = {}
+    for fp in sources:
+        rel = fp.relative_to(root).as_posix()
+        hs_module, _ = _ext_hierarchical_module(rel, used_mods, strip_dirs=eff_cfg.strip_dirs)
+        mod_to_src[hs_module] = fp
+        spec_rel = (spec_dir / _module_to_rel_path(hs_module)).relative_to(root).as_posix()
+        spec_rel_to_src_rel[spec_rel] = rel
+    return mod_to_src, spec_rel_to_src_rel
+
+
 def _resolve_is_pure_auto_spec(
     m: SpecModule,
-    live_targets: Sequence[str],
+    is_rust: Optional[bool] = None,
 ) -> bool:
-    if len(live_targets) != 1:
-        return False
-    suffix = pathlib.Path(live_targets[0]).suffix
-    if suffix not in (".rs", ".hs"):
-        return False
     if any(imp != "SpecPrelude" for imp in m.imports):
         return False
-    is_rust = suffix == ".rs"
     for fn in m.functions.values():
         if _resolve_is_auto_leaf_stub(fn, is_rust):
             continue
@@ -2135,14 +2129,18 @@ def _resolve_edit_exports(
     return text[: mod_match.start()] + new_hdr + text[after_idx + 5 :]
 
 
-def _resolve_is_auto_leaf_stub(fn: DeclSpec, is_rust: bool) -> bool:
+def _resolve_is_auto_leaf_stub(fn: DeclSpec, is_rust: Optional[bool] = None) -> bool:
     if fn.status != "LEAF":
         return False
     if fn.signature != f"{fn.name} :: String -> String":
         return False
-    if is_rust:
-        return bool(re.match(r"^[a-z_][A-Za-z0-9_]*:\s", fn.leaf_intent))
-    return "::" in fn.leaf_intent
+    is_rs_summary = bool(re.match(r"^[a-z_][A-Za-z0-9_]*:\s", fn.leaf_intent))
+    is_hs_summary = "::" in fn.leaf_intent
+    if is_rust is True:
+        return is_rs_summary
+    if is_rust is False:
+        return is_hs_summary
+    return is_rs_summary or is_hs_summary
 
 
 def _resolve_remove_top_level_fn(lines: List[str], fn_name: str) -> List[str]:
@@ -2375,6 +2373,7 @@ def cmd_resolve(
             prelude_path.write_text(EXTRACT_PRELUDE_SRC, encoding="utf-8")
 
     sources = _ext_discover_sources(root, scope, explicit_files=(), cfg=eff_cfg)
+    mod_to_src, _ = _build_source_spec_map(root, cfg=eff_cfg, scope="all")
     mods = load_spec_modules(root, spec_dir)
     outline_mod: Optional[SpecModule] = None
     spec_mods: List[SpecModule] = []
@@ -2386,22 +2385,38 @@ def cmd_resolve(
         else:
             spec_mods.append(m)
 
-    # Phase A: prune orphan specs whose @target files no longer exist.
+    def _match_source(m: SpecModule) -> Optional[pathlib.Path]:
+        mapped = mod_to_src.get(m.module_name)
+        if mapped is not None and mapped.is_file():
+            return mapped
+        for t in m.targets:
+            cand = root / t
+            if cand.is_file():
+                return cand
+        return None
+
+    # Phase A: prune ONLY pure auto-extracted orphans (preserve hand-written conceptual specs).
     surviving_mods: List[SpecModule] = []
     pruned_mod_names: List[str] = []
     for m in spec_mods:
-        if m.targets and not any((root / t).is_file() for t in m.targets):
-            actions.append(("PRUNE-ORPHAN", m.rel_path))
-            pruned_cnt += 1
-            pruned_mod_names.append(m.module_name)
-            if not dry_run:
-                orphan_fp = root / m.rel_path
-                orphan_fp.unlink()
-                _prune_empty_parent_dirs(orphan_fp, spec_dir)
-            continue
+        matched_src = _match_source(m)
+        if matched_src is None:
+            is_auto_orphan = _resolve_is_pure_auto_spec(m) and (
+                bool(m.functions) or not m.types or bool(m.targets)
+            )
+            if is_auto_orphan:
+                actions.append(("PRUNE-ORPHAN", m.rel_path))
+                pruned_cnt += 1
+                pruned_mod_names.append(m.module_name)
+                if not dry_run:
+                    orphan_fp = root / m.rel_path
+                    orphan_fp.unlink()
+                    _prune_empty_parent_dirs(orphan_fp, spec_dir)
+                continue
         surviving_mods.append(m)
 
-    # Phase B: sync surviving specs (full sync & canonical migration for pure auto specs; zoom-preserving sync for custom specs).
+    # Phase B: sync surviving specs (full pure-Haskell sync & migration for pure auto specs;
+    # zoom-preserving sync for custom specs; conceptual specs with no matching source stay untouched).
     outline_path = spec_dir / f"{ENTRY_MODULE_NAME}.hs"
     outline_text = outline_path.read_text(encoding="utf-8") if outline_path.is_file() else ""
     active_entries: List[Tuple[str, str, str]] = []  # (sort_key, hs_module, rel_target)
@@ -2411,21 +2426,22 @@ def cmd_resolve(
         used_mods.add(m.module_name)
         fp = root / m.rel_path
         orig_text = fp.read_text(encoding="utf-8")
-        live_targets = [t.replace("\\", "/") for t in m.targets if (root / t).is_file()]
-        for lt in live_targets:
-            covered_targets.add(lt)
-        primary_tgt = live_targets[0] if live_targets else m.module_name
+        matched_src = _match_source(m)
+        if matched_src is None:
+            active_entries.append((m.rel_path, m.module_name, m.rel_path))
+            continue
+        primary_tgt = matched_src.relative_to(root).as_posix()
+        covered_targets.add(primary_tgt)
+        is_rust = matched_src.suffix == ".rs"
         eff_mod_name = m.module_name
-        if _resolve_is_pure_auto_spec(m, live_targets):
+        if _resolve_is_pure_auto_spec(m, is_rust=is_rust):
             canon_mod, canon_domain = _ext_hierarchical_module(primary_tgt, set(), strip_dirs=eff_cfg.strip_dirs)
             canon_path = spec_dir / _module_to_rel_path(canon_mod)
             if canon_path.resolve() != fp.resolve() and not canon_path.exists() and canon_mod not in used_mods:
-                tgt = root / primary_tgt
-                is_rust = tgt.suffix == ".rs"
                 parsed = (
-                    _ext_parse_rs(root, tgt, set(), strip_dirs=eff_cfg.strip_dirs)
+                    _ext_parse_rs(root, matched_src, set(), strip_dirs=eff_cfg.strip_dirs)
                     if is_rust
-                    else _ext_parse_hs(root, tgt, set(), strip_dirs=eff_cfg.strip_dirs)
+                    else _ext_parse_hs(root, matched_src, set(), strip_dirs=eff_cfg.strip_dirs)
                 )
                 parsed.hs_module = canon_mod
                 parsed.spec_domain = canon_domain
@@ -2451,12 +2467,12 @@ def cmd_resolve(
                         fp.write_text(new_text, encoding="utf-8")
         else:
             anc_text, anc_changed, anc_notes = _resolve_sync_anchors_in_text(
-                root, orig_text, allow_backfill=True
+                root, orig_text, allow_backfill=False
             )
             body_changed = False
             body_notes: List[str] = []
             final_text = anc_text
-            if len(live_targets) == 1 and pathlib.Path(primary_tgt).suffix in (".rs", ".hs"):
+            if matched_src.suffix in (".rs", ".hs"):
                 final_text, body_changed, body_notes = _resolve_sync_custom_body(
                     root, m, anc_text, primary_tgt, outline_text, eff_cfg
                 )
@@ -2545,12 +2561,7 @@ def cmd_resolve(
     )
 
     if verify and not dry_run:
-        for rc in (
-            cmd_check(root, spec_dir, no_ghc=False, max_loc=eff_cfg.max_loc),
-            cmd_check_anchors(root, spec_dir, strict=True),
-        ):
-            if rc != 0:
-                return rc
+        return cmd_check(root, spec_dir, no_ghc=False, max_loc=eff_cfg.max_loc)
     return 0
 
 
@@ -2630,7 +2641,6 @@ def cmd_extract(
     if verify:
         for rc in (
             cmd_check(root, out_dir, no_ghc=False, max_loc=eff_cfg.max_loc),
-            cmd_check_anchors(root, out_dir, strict=True),
             cmd_outline(root, out_dir, file_filter=None, as_json=False, expand_imports=False),
             cmd_run(root, out_dir),
         ):
@@ -2806,14 +2816,8 @@ def cmd_check(
         for h in hits:
             print("  " + h)
         return 1
-    target_warns = collect_target_warnings(root, spec_dir)
-    _, anchor_warns = check_anchors_data(root, spec_dir)
-    all_warns = target_warns + anchor_warns
-    for w in all_warns:
-        print(w)
     mode = "static-only" if no_ghc else "ghc -fno-code"
-    warn_suffix = f" warnings={len(all_warns)}" if all_warns else ""
-    print(f"[spec-check:PASS] files={len(files)} mode={mode} violations=0{warn_suffix}")
+    print(f"[spec-check:PASS] files={len(files)} mode={mode} violations=0")
     return 0
 
 
@@ -2946,6 +2950,7 @@ def cmd_outline(
 ) -> int:
     mods = load_spec_modules(root, spec_dir)
     if verbose:
+        mod_to_src, _ = _build_source_spec_map(root, scope="all")
         selected = [
             m
             for m in mods
@@ -2958,18 +2963,24 @@ def cmd_outline(
                 m.module_name,
             )
         )
+
+        def _resolved_targets(m: SpecModule) -> List[str]:
+            if m.targets:
+                return [t.replace("\\", "/") for t in m.targets]
+            mapped = mod_to_src.get(m.module_name)
+            return [mapped.relative_to(root).as_posix()] if mapped is not None else []
+
         target_paths = [
             (root / t).resolve()
             for m in selected
-            for t in m.targets
+            for t in _resolved_targets(m)
             if (root / t).is_file()
         ]
         by_file, fn_map = _cg_build_graph(root, target_paths)
         out_mods = []
         for m in selected:
             target_entries = []
-            for t in m.targets:
-                rel = t.replace("\\", "/")
+            for rel in _resolved_targets(m):
                 target_entries.append({"target": rel, "tree": _cg_render_file_tree(rel, by_file, fn_map)})
             out_mods.append({"module": m.module_name, "path": m.rel_path, "targets": target_entries})
         if as_json:
@@ -3083,6 +3094,7 @@ def compute_spec_diff(
     )
     untouched = [p for p in all_spec_files if p not in changed_paths and pathlib.Path(p).name != PRELUDE_NAME]
 
+    mod_to_src, spec_rel_to_src_rel = _build_source_spec_map(root, scope="all")
     changed_entries: List[Dict[str, object]] = []
     affected_targets: Set[str] = set()
     for rel in sorted(changed_paths):
@@ -3104,8 +3116,15 @@ def compute_spec_diff(
         before_mod = parse_spec_text(rel, before_text) if before_text is not None else None
         after_mod = parse_spec_text(rel, after_text) if after_text is not None else None
         events = _compare_modules(before_mod, after_mod)
-        targets = (after_mod or before_mod).targets if (after_mod or before_mod) else []
-        anchors = [asdict(a) for a in ((after_mod or before_mod).anchors if (after_mod or before_mod) else [])]
+        mod_ref = after_mod or before_mod
+        targets = list(mod_ref.targets) if mod_ref and mod_ref.targets else []
+        if not targets:
+            inferred = spec_rel_to_src_rel.get(rel)
+            if not inferred and mod_ref and mod_ref.module_name in mod_to_src:
+                inferred = mod_to_src[mod_ref.module_name].relative_to(root).as_posix()
+            if inferred:
+                targets = [inferred]
+        anchors = [asdict(a) for a in (mod_ref.anchors if mod_ref else [])]
         affected_targets.update(targets)
 
         hunk_lines = list(
@@ -3331,7 +3350,6 @@ def run_self_test() -> int:
                 failures.append(f"Expected audit violation for {label}, got 0")
         draft_src = (
             "{-# LANGUAGE GHC2021 #-}\n"
-            "-- @target: src/nope.rs\n"
             "module BadSpec (draftOnlyFn) where\n"
             "import SpecPrelude (leaf)\n"
             "draftOnlyFn :: Int -> Int\n"
@@ -3339,10 +3357,7 @@ def run_self_test() -> int:
         )
         bad_file.write_text(draft_src, encoding="utf-8")
         if cmd_check(root, specs, no_ghc=False) != 0:
-            failures.append("Expected missing @target + drafted function to PASS `check` with [WARN]")
-        t_warns = collect_target_warnings(root, specs)
-        if not any("src/nope.rs" in w for w in t_warns):
-            failures.append(f"Expected missing @target warning for src/nope.rs, got {t_warns}")
+            failures.append("Expected pure-Haskell drafted spec with no @target to PASS `check`")
         bad_file.unlink()
 
         # 6. Outline.main validation + ordering + build + run (no Main.main collision).
@@ -3465,7 +3480,6 @@ def run_self_test() -> int:
         alpha_spec = res_specs / "GhDomain" / "Alpha.hs"
         alpha_custom = (
             "{-# LANGUAGE GHC2021 #-}\n"
-            "-- @target: crates/gh_domain/src/alpha.rs\n"
             "-- @anchor: crates/gh_domain/src/alpha.rs :: keep_me, gone_fn\n"
             "module GhDomain.Alpha (customExpanded) where\n"
             "import SpecPrelude (leafOn)\n"
@@ -3473,6 +3487,15 @@ def run_self_test() -> int:
             "customExpanded x = leafOn x \"Custom keep note\"\n"
         )
         alpha_spec.write_text(alpha_custom, encoding="utf-8")
+        # Hand-written conceptual spec with no @target and no matching source file must be preserved.
+        design_note = res_specs / "DesignNote.hs"
+        design_note.write_text(
+            "{-# LANGUAGE GHC2021 #-}\n"
+            "module DesignNote (idea) where\n"
+            "idea :: Int -> Int\n"
+            "idea x = x + 1\n",
+            encoding="utf-8",
+        )
         (gh_src / "alpha.rs").write_text(
             "pub fn keep_me() {}\npub fn fresh_fn() {}\n",
             encoding="utf-8",
@@ -3492,11 +3515,23 @@ def run_self_test() -> int:
             failures.append("Expected `resolve` to prune GhDomain/Orphan.hs")
         if not (res_specs / "GhDomain" / "Beta.hs").is_file():
             failures.append("Expected `resolve` to add GhDomain/Beta.hs")
+        beta_txt = (res_specs / "GhDomain" / "Beta.hs").read_text(encoding="utf-8")
+        if "-- @target:" in beta_txt or "-- @anchor:" in beta_txt:
+            failures.append(f"Expected generated spec to be pure Haskell without @target/@anchor, got:\n{beta_txt}")
+        if not design_note.is_file():
+            failures.append("Expected `resolve` to preserve hand-written conceptual DesignNote.hs")
         alpha_after = alpha_spec.read_text(encoding="utf-8")
         if "customExpanded" not in alpha_after or "Custom keep note" not in alpha_after:
             failures.append("Expected `resolve` to preserve customExpanded and custom leafOn note")
         if "gone_fn" in alpha_after:
             failures.append("Expected `resolve` to prune gone_fn from GhDomain/Alpha.hs @anchor")
+        # Path-based diff infers affected_targets even without -- @target: metadata.
+        subprocess.run(["git", "init", "-q"], cwd=str(res_root), check=True)
+        subprocess.run(["git", "config", "user.email", "t@t"], cwd=str(res_root), check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=str(res_root), check=True)
+        res_diff = compute_spec_diff(res_root, res_specs, "HEAD", staged=False)
+        if "crates/gh_domain/src/alpha.rs" not in res_diff["affected_targets"]:  # type: ignore[operator]
+            failures.append(f"Expected path-inferred target in diff, got {res_diff['affected_targets']}")
         res_vtxt = (res_specs / VERBOSE_OUTLINE_FILENAME).read_text(encoding="utf-8")
         if "beta_leaf [TERMINAL]" not in res_vtxt:
             failures.append(f"Expected `beta_leaf [TERMINAL]` in resolved OUTLINE_VERBOSE.txt, got:\n{res_vtxt}")
